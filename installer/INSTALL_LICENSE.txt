@@ -1,0 +1,25 @@
+MiaoQu OCR - License notice
+
+Application code: Apache License 2.0. See licenses\LICENSE after installation.
+
+OCR model weights: from datalab-to/indra-ocr, under a modified OpenRAIL-M
+license with use restrictions. The full text is in
+licenses\LICENSE-INDRA-MODELS.txt and at
+https://huggingface.co/datalab-to/indra-ocr
+
+The model weights are distributed with this installer. Read and comply with the
+full OpenRAIL-M terms and its use restrictions before using or redistributing
+them. Per upstream: the weights are free for research, personal use, and
+startups under $20M in funding/revenue; they may not be used competitively with
+the Datalab API. Commercial licensing: https://www.datalab.to/pricing
+
+This project is not affiliated with or endorsed by Datalab.
+
+By installing or using this program you acknowledge and agree to these licenses.
+If you do not agree, do not install.
+
+A Chinese license summary is available in README.md inside the installation
+folder and in the source repository.
+
+xbbkok
+https://github.com/xbbkok/miaoqu-ocr

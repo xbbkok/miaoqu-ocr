@@ -1,0 +1,30 @@
+秒取 OCR (MiaoQu OCR)
+Copyright 2026 xbbkok and contributors
+
+This product includes software and model weights from the Indra OCR project:
+
+  Indra OCR code
+  Copyright Datalab
+  Licensed under the Apache License, Version 2.0
+  https://github.com/datalab-to/indra
+
+  Indra OCR model weights
+  Copyright Datalab
+  Licensed under a modified OpenRAIL-M license
+  https://huggingface.co/datalab-to/indra-ocr
+
+Modifications made in this repository:
+
+  - indra_ocr/pipeline.py: lines now also carry the private _spans attribute
+    (per-token text and centre x positions) so the application can rebuild the
+    original column layout of screenshots. The public Page.text, markdown and
+    JSON output are unchanged.
+  - screen_ocr/: the Windows tray application (capture, selection overlay,
+    OCR/screenshot modes, result window, settings) was added.
+
+The model weights are not included in the source archive. They are included in
+the release installer and portable builds. See LICENSE-INDRA-MODELS.txt for the
+full model license and use restrictions.
+
+This project is not endorsed by or affiliated with Datalab. "Indra" and
+"Datalab" are used only to credit the original project and model.
