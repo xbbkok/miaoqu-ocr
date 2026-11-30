@@ -1,0 +1,1964 @@
+"""WeChat-style full-screen capture overlay.
+
+The window stays on screen from the first drag until the user copies, saves,
+pins or closes it.  The toolbar follows the selection, the selection can be
+moved and resized with eight handles, and annotations are anchored to the
+frozen screenshot so they stay aligned when the crop changes.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import math
+import queue
+import threading
+import tkinter as tk
+from ctypes import wintypes
+from datetime import datetime
+from tkinter import filedialog, messagebox
+
+from PIL import Image, ImageEnhance, ImageGrab, ImageTk
+
+from . import ui
+from .annotations import PALETTE, Annotation, render_annotations
+from .capture import virtual_screen
+from .panels import OcrPanel, PinWindow, TranslateWindow
+from .selection import SelectionRect
+from .toolbar import Toolbar
+
+log = logging.getLogger("miaoqu_ocr.overlay")
+
+STATE_IDLE = "idle"
+STATE_SELECTING = "selecting"
+STATE_EDIT = "edit"
+STATE_DRAWING = "drawing"
+STATE_LONG = "long"
+STATE_LONG_PREVIEW = "long_preview"
+
+BORDER = "#07c160"
+DIM_FACTOR = 0.38
+VK_F8 = 0x77
+VK_F9 = 0x78
+
+
+def _key_down(code: int) -> bool:
+    return bool(ctypes.windll.user32.GetAsyncKeyState(code) & 0x8000)
+
+
+def _root_hwnd(window: tk.Misc) -> int:
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    handle = user32.GetAncestor(wintypes.HWND(window.winfo_id()), 2)
+    return int(handle or window.winfo_id())
+
+
+class CaptureOverlay:
+    def __init__(
+        self,
+        root: tk.Misc,
+        engine,
+        cfg,
+        mode: str = "wechat",
+        on_done=None,
+        shot: Image.Image | None = None,
+        bbox: tuple | None = None,
+        initial_text: str = "",
+    ):
+        self.root = root
+        self.engine = engine
+        self.cfg = cfg
+        self.mode = mode if mode in ("wechat", "ocr", "copy") else "wechat"
+        self.on_done = on_done
+        self.vx, self.vy, self.vw, self.vh = virtual_screen()
+        if self.vw <= 0 or self.vh <= 0:
+            raise RuntimeError("无法获取屏幕尺寸")
+
+        if shot is None:
+            self.shot = ImageGrab.grab(all_screens=True).convert("RGB")
+        else:
+            self.shot = shot.convert("RGB").copy()
+        if self.shot.size != (self.vw, self.vh):
+            self.shot = self.shot.resize((self.vw, self.vh), Image.LANCZOS)
+        self.dimmed = ImageEnhance.Brightness(self.shot).enhance(DIM_FACTOR)
+
+        self.closed = False
+        self.selection: SelectionRect | None = None
+        self.state = STATE_IDLE
+        self.tool: str | None = None
+        self.color = PALETTE[0]
+        self.line_width = 4
+        self.annotations: list[Annotation] = []
+        self.history: list[list[Annotation]] = [[]]
+        self.history_index = 0
+
+        self._drag_mode: str | None = None
+        self._drag_start = (0, 0)
+        self._drag_origin: SelectionRect | None = None
+        self._drag_handle: str | None = None
+        self._prev_selection: SelectionRect | None = None
+        self._prev_annotations: list[Annotation] = []
+        self._prev_history: list[list[Annotation]] = [[]]
+        self._prev_history_index = 0
+        self._drawing = False
+        self._start = (0.0, 0.0)
+        self._points: list[tuple[float, float]] = []
+        self._mouse = (0, 0)
+
+        self._text_entry: tk.Entry | None = None
+        self._text_point: tuple[float, float, int] | None = None
+        self._text_cancel = False
+
+        self._photo_dim = None
+        self._photo_sel = None
+        self._refresh_job = None
+        self._toast_job = None
+
+        self._panel: OcrPanel | None = None
+        self._ocr_token = 0
+        self._ocr_running = False
+        self._redact_running = False
+        self._translate_token = 0
+        self._worker: queue.Queue = queue.Queue()
+
+        self._long_active = False
+        self._long_stitching = False
+        self._long_frames: list[Image.Image] = []
+        self._long_last: Image.Image | None = None
+        self._long_key_state = {VK_F8: False, VK_F9: False}
+        self._long_tick_count = 0
+        self._long_target_hwnd = None
+        self._long_hint = None
+        self._long_label = None
+        self._long_tick_job = None
+        self._long_hidden = False
+        self._capture_excluded = False
+        self._orig_exstyle = None
+
+        self._long_image: Image.Image | None = None
+        self._long_base = None
+        self._long_photo = None
+        self._long_scale = 1.0
+        self._long_offset = (0, 0)
+        self._long_view_h = 1
+        self._long_scroll = 0
+
+        self._build()
+        log.info("overlay opened mode=%s bbox=%s", self.mode, bbox)
+
+        if bbox is not None and self.mode == "wechat":
+            self.selection = SelectionRect.from_box(
+                (
+                    int(bbox[0]) - self.vx,
+                    int(bbox[1]) - self.vy,
+                    int(bbox[2]) - self.vx,
+                    int(bbox[3]) - self.vy,
+                )
+            ).clamped(self.vw, self.vh)
+            self.state = STATE_EDIT
+
+        self._refresh()
+        self.win.deiconify()
+        self.win.update_idletasks()
+        ui.set_window_rect(
+            self.win, self.vx, self.vy, self.vw, self.vh, topmost=True, show=True
+        )
+        self.win.lift()
+        self.win.focus_force()
+        self.canvas.focus_set()
+        self._set_capture_excluded()
+
+        if self.state == STATE_EDIT:
+            self._enter_edit(initial_text)
+        else:
+            self._show_hint()
+
+        self._poll_job = self.win.after(80, self._poll_worker)
+
+    # ------------------------------------------------------------------ UI
+    def _build(self) -> None:
+        self.win = tk.Toplevel(self.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="#000000")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.canvas = tk.Canvas(
+            self.win,
+            width=self.vw,
+            height=self.vh,
+            bg="#000000",
+            highlightthickness=0,
+            bd=0,
+            cursor="crosshair",
+            takefocus=1,
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        self._photo_dim = ImageTk.PhotoImage(self.dimmed)
+        self.canvas.create_image(0, 0, image=self._photo_dim, anchor="nw")
+
+        self._selection_item = self.canvas.create_image(
+            0, 0, anchor="nw", state="hidden"
+        )
+        self._border = self.canvas.create_rectangle(
+            0,
+            0,
+            0,
+            0,
+            outline=BORDER,
+            width=max(1, ui.S(2)),
+            state="hidden",
+        )
+        self._handles = [
+            self.canvas.create_rectangle(
+                0,
+                0,
+                0,
+                0,
+                fill="#ffffff",
+                outline=BORDER,
+                width=max(1, ui.S(1)),
+                state="hidden",
+            )
+            for _ in range(8)
+        ]
+
+        self._badge_bg = self.canvas.create_polygon(
+            0,
+            0,
+            0,
+            0,
+            smooth=True,
+            splinesteps=16,
+            fill="#101214",
+            outline="",
+            state="hidden",
+        )
+        self._badge_text = self.canvas.create_text(
+            0,
+            0,
+            text="",
+            fill="#ffffff",
+            font=ui.font(10, "bold"),
+            anchor="nw",
+            state="hidden",
+        )
+
+        self._readout_bg = self.canvas.create_polygon(
+            0,
+            0,
+            0,
+            0,
+            smooth=True,
+            splinesteps=16,
+            fill="#101214",
+            outline="",
+            state="hidden",
+        )
+        self._readout_text = self.canvas.create_text(
+            0,
+            0,
+            text="",
+            fill="#ffffff",
+            font=ui.font(9),
+            anchor="nw",
+            state="hidden",
+        )
+
+        self._hint_bg = self.canvas.create_polygon(
+            0,
+            0,
+            0,
+            0,
+            smooth=True,
+            splinesteps=16,
+            fill="#101214",
+            outline="",
+            state="hidden",
+        )
+        self._hint_text = self.canvas.create_text(
+            0,
+            0,
+            text="拖动鼠标框选区域    Esc / 右键取消",
+            fill="#ffffff",
+            font=ui.font(14),
+            anchor="nw",
+            state="hidden",
+        )
+
+        self._toast_bg = self.canvas.create_polygon(
+            0,
+            0,
+            0,
+            0,
+            smooth=True,
+            splinesteps=16,
+            fill="#101214",
+            outline="",
+            state="hidden",
+        )
+        self._toast_text = self.canvas.create_text(
+            0,
+            0,
+            text="",
+            fill="#ffffff",
+            font=ui.font(11),
+            anchor="nw",
+            state="hidden",
+        )
+        self._progress_bg = self.canvas.create_polygon(
+            0,
+            0,
+            0,
+            0,
+            smooth=True,
+            splinesteps=16,
+            fill="#101214",
+            outline="",
+            state="hidden",
+        )
+        self._progress_text = self.canvas.create_text(
+            0,
+            0,
+            text="",
+            fill="#ffffff",
+            font=ui.font(14, "bold"),
+            anchor="center",
+            state="hidden",
+        )
+
+        self.toolbar = Toolbar(self.win, self)
+
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.win.bind("<Button-3>", self._on_right_click)
+        for widget in (self.win, self.canvas):
+            widget.bind("<Escape>", self._on_escape)
+            widget.bind("<Return>", self._on_enter)
+            widget.bind("<KP_Enter>", self._on_enter)
+            widget.bind("<Control-s>", lambda _e: self._save_shortcut())
+            widget.bind("<Control-S>", lambda _e: self._save_shortcut())
+            widget.bind("<Control-c>", self._on_ctrl_c)
+            widget.bind("<Control-C>", self._on_ctrl_c)
+            widget.bind("<Control-z>", lambda _e: self._undo_shortcut())
+            widget.bind("<Control-Z>", lambda _e: self._undo_shortcut())
+            widget.bind("<Control-y>", lambda _e: self._redo_shortcut())
+            widget.bind("<Control-Y>", lambda _e: self._redo_shortcut())
+            widget.bind("<Control-Shift-L>", lambda _e: self._longshot_shortcut())
+            widget.bind("<Control-Shift-l>", lambda _e: self._longshot_shortcut())
+            widget.bind("<MouseWheel>", self._on_wheel)
+
+    def _show_hint(self) -> None:
+        if self.selection is not None:
+            return
+        self.canvas.itemconfigure(self._hint_text, state="normal")
+        self.canvas.itemconfigure(self._hint_bg, state="normal")
+        x, y = self.vw // 2, ui.S(42)
+        self.canvas.coords(self._hint_text, x, y)
+        self.canvas.itemconfigure(self._hint_text, anchor="center")
+        bbox = self.canvas.bbox(self._hint_text)
+        if bbox:
+            pad_x, pad_y = ui.S(18), ui.S(8)
+            points = ui.round_rect_points(
+                bbox[0] - pad_x,
+                bbox[1] - pad_y,
+                bbox[2] + pad_x,
+                bbox[3] + pad_y,
+                ui.S(9),
+            )
+            self.canvas.coords(self._hint_bg, *points)
+        self.canvas.tag_raise(self._hint_bg)
+        self.canvas.tag_raise(self._hint_text)
+
+    def _hide_hint(self) -> None:
+        self.canvas.itemconfigure(self._hint_bg, state="hidden")
+        self.canvas.itemconfigure(self._hint_text, state="hidden")
+
+    # ------------------------------------------------------------- selection
+    def _point(self, event) -> tuple[int, int]:
+        x = min(max(int(event.x), 0), max(0, self.vw - 1))
+        y = min(max(int(event.y), 0), max(0, self.vh - 1))
+        return x, y
+
+    def _clamp_to_selection(self, x: float, y: float) -> tuple[float, float]:
+        sel = self.selection
+        if sel is None:
+            return x, y
+        return (
+            min(max(float(x), sel.x0), max(sel.x0, sel.x1 - 1)),
+            min(max(float(y), sel.y0), max(sel.y0, sel.y1 - 1)),
+        )
+
+    def _on_press(self, event) -> None:
+        if self.closed or self.state in (STATE_LONG, STATE_LONG_PREVIEW):
+            return
+        x, y = self._point(event)
+        self._mouse = (x, y)
+        if self._text_entry is not None:
+            self._commit_text()
+
+        if self.state == STATE_SELECTING:
+            self._drag_mode = "new"
+            self._drag_start = (x, y)
+            self.selection = SelectionRect.from_points((x, y), (x, y))
+            return
+
+        if self.selection is not None and self.state in (STATE_EDIT, STATE_DRAWING):
+            tolerance = max(ui.S(7), 5)
+            handle = self.selection.handle_at(x, y, tolerance)
+            if handle is not None:
+                self._cancel_drawing()
+                self._drag_mode = "resize"
+                self._drag_handle = handle
+                self._drag_start = (x, y)
+                self._drag_origin = self.selection
+                self.state = STATE_EDIT
+                return
+            if self.selection.contains(x, y):
+                if self.tool == "text":
+                    self._open_text((x, y))
+                    return
+                if self.tool is not None:
+                    self._start_drawing(x, y)
+                    return
+                self._drag_mode = "move"
+                self._drag_start = (x, y)
+                self._drag_origin = self.selection
+                return
+            if self.tool is None:
+                self._begin_new_selection(x, y)
+            return
+
+        self._begin_new_selection(x, y)
+
+    def _begin_new_selection(self, x: int, y: int) -> None:
+        self._prev_selection = self.selection
+        self._prev_annotations = list(self.annotations)
+        self._prev_history = [list(item) for item in self.history]
+        self._prev_history_index = self.history_index
+        self._drag_mode = "new"
+        self._drag_start = (x, y)
+        self.selection = SelectionRect.from_points((x, y), (x, y))
+        self.state = STATE_SELECTING
+        self._hide_hint()
+        self.toolbar.hide()
+        self._close_panel()
+        self._refresh()
+
+    def _on_drag(self, event) -> None:
+        if self.closed or self._drag_mode is None:
+            if self._drawing:
+                self._on_drawing_motion(event)
+            return
+        x, y = self._point(event)
+        self._mouse = (x, y)
+        if self._drag_mode == "new":
+            self.selection = SelectionRect.from_points(self._drag_start, (x, y))
+            self.selection = self.selection.clamped(self.vw, self.vh)
+            self._schedule_refresh()
+        elif self._drag_mode == "move" and self._drag_origin is not None:
+            dx = x - self._drag_start[0]
+            dy = y - self._drag_start[1]
+            self.selection = self._drag_origin.moved(dx, dy, self.vw, self.vh)
+            self._schedule_refresh()
+        elif self._drag_mode == "resize" and self._drag_origin is not None:
+            dx = x - self._drag_start[0]
+            dy = y - self._drag_start[1]
+            self.selection = self._drag_origin.resized(
+                self._drag_handle or "se", dx, dy, self.vw, self.vh
+            )
+            self._schedule_refresh()
+        if self._drawing:
+            self._on_drawing_motion(event)
+
+    def _on_release(self, event) -> None:
+        if self.closed:
+            return
+        x, y = self._point(event)
+        self._mouse = (x, y)
+        if self._drag_mode == "new":
+            valid = (
+                self.selection is not None
+                and self.selection.width >= max(6, ui.S(4))
+                and self.selection.height >= max(6, ui.S(4))
+            )
+            if valid:
+                if self.mode != "wechat":
+                    log.info("selection ready mode=%s bbox=%s", self.mode, self._screen_bbox())
+                    self._handoff()
+                    return
+                self.annotations = []
+                self.history = [[]]
+                self.history_index = 0
+                self.toolbar.set_history(False, False)
+                self._enter_edit()
+            else:
+                self.selection = self._prev_selection
+                self.annotations = self._prev_annotations
+                self.history = self._prev_history
+                self.history_index = self._prev_history_index
+                self.state = STATE_EDIT if self.selection is not None else STATE_IDLE
+                if self.selection is None:
+                    self._show_hint()
+                self._refresh()
+                if self.state == STATE_EDIT:
+                    self._show_toolbar()
+        elif self._drag_mode in ("move", "resize"):
+            self.state = STATE_EDIT
+            self._refresh()
+            self._show_toolbar()
+        self._drag_mode = None
+        self._drag_handle = None
+        self._drag_origin = None
+        if self._drawing:
+            self._finish_drawing(x, y)
+        self.focus_canvas()
+
+    def _schedule_refresh(self) -> None:
+        if self._refresh_job is None:
+            self._refresh_job = self.win.after(16, self._do_refresh)
+
+    def _do_refresh(self) -> None:
+        self._refresh_job = None
+        self._refresh()
+
+    def _refresh(self) -> None:
+        if self.closed:
+            return
+        if self.state == STATE_LONG_PREVIEW:
+            self._refresh_long()
+            return
+        sel = self.selection
+        if sel is None:
+            self._hide_selection()
+            self.toolbar.hide()
+            return
+        x0, y0, x1, y1 = sel.box()
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            self._hide_selection()
+            return
+
+        crop = self.shot.crop((x0, y0, x1, y1))
+        if self.annotations:
+            crop = render_annotations(crop, self.annotations, origin=(x0, y0))
+        self._photo_sel = ImageTk.PhotoImage(crop)
+        self.canvas.itemconfigure(
+            self._selection_item,
+            image=self._photo_sel,
+            state="normal",
+        )
+        self.canvas.coords(self._selection_item, x0, y0)
+
+        self.canvas.coords(self._border, x0, y0, x1, y1)
+        self.canvas.itemconfigure(self._border, state="normal")
+
+        show_handles = self.state in (STATE_EDIT, STATE_DRAWING)
+        size = max(6, ui.S(7))
+        for item, (_name, (hx, hy)) in zip(
+            self._handles, sel.handle_points().items()
+        ):
+            self.canvas.coords(
+                item,
+                hx - size // 2,
+                hy - size // 2,
+                hx + size // 2,
+                hy + size // 2,
+            )
+            self.canvas.itemconfigure(
+                item, state="normal" if show_handles else "hidden"
+            )
+
+        self._draw_badge(sel)
+        self._update_readout(*self._mouse)
+        self.canvas.tag_raise(self._selection_item)
+        self.canvas.tag_raise(self._border)
+        for item in self._handles:
+            self.canvas.tag_raise(item)
+        for item in (
+            self._badge_bg,
+            self._badge_text,
+            self._readout_bg,
+            self._readout_text,
+        ):
+            self.canvas.tag_raise(item)
+        self.canvas.tag_raise("preview")
+
+        if self.state in (STATE_EDIT, STATE_DRAWING) and self.mode == "wechat":
+            self._show_toolbar()
+        elif self.state == STATE_LONG:
+            self.toolbar.hide()
+        else:
+            self.toolbar.hide()
+
+    def _hide_selection(self) -> None:
+        for item in (
+            self._selection_item,
+            self._border,
+            *self._handles,
+            self._badge_bg,
+            self._badge_text,
+            self._readout_bg,
+            self._readout_text,
+        ):
+            self.canvas.itemconfigure(item, state="hidden")
+
+    def _draw_badge(self, sel: SelectionRect) -> None:
+        label = f"{sel.width} × {sel.height}"
+        self.canvas.itemconfigure(self._badge_text, text=label, state="normal")
+        bbox = self.canvas.bbox(self._badge_text)
+        if not bbox:
+            return
+        width = bbox[2] - bbox[0] + ui.S(12)
+        height = bbox[3] - bbox[1] + ui.S(8)
+        bx = sel.x0 + ui.S(6)
+        by = sel.y0 + ui.S(6)
+        if bx + width > sel.x1:
+            bx = sel.x1 - width - ui.S(4)
+        if by + height > sel.y1:
+            by = max(0, sel.y0 - height - ui.S(4))
+        bx = min(max(bx, 0), max(0, self.vw - width))
+        by = min(max(by, 0), max(0, self.vh - height))
+        points = ui.round_rect_points(
+            bx, by, bx + width, by + height, ui.S(5)
+        )
+        self.canvas.coords(self._badge_bg, *points)
+        self.canvas.itemconfigure(self._badge_bg, state="normal")
+        self.canvas.coords(self._badge_text, bx + ui.S(6), by + ui.S(4))
+        self.canvas.tag_raise(self._badge_bg, self._border)
+        self.canvas.tag_raise(self._badge_text, self._badge_bg)
+
+    def _update_readout(self, x: int, y: int) -> None:
+        sel = self.selection
+        if sel is None:
+            self.canvas.itemconfigure(self._readout_bg, state="hidden")
+            self.canvas.itemconfigure(self._readout_text, state="hidden")
+            return
+        try:
+            pixel = self.shot.getpixel((int(x), int(y)))
+            color = "#%02x%02x%02x" % pixel[:3]
+        except Exception:
+            color = "—"
+        self.canvas.itemconfigure(
+            self._readout_text,
+            text=f"{int(x)}, {int(y)}    {color}",
+            state="normal",
+        )
+        bbox = self.canvas.bbox(self._readout_text)
+        if not bbox:
+            return
+        width = bbox[2] - bbox[0] + ui.S(12)
+        height = bbox[3] - bbox[1] + ui.S(8)
+        bx = sel.x0
+        by = sel.y1 + ui.S(5)
+        if by + height > self.vh:
+            by = sel.y0 - height - ui.S(5)
+        bx = min(max(bx, 0), max(0, self.vw - width))
+        by = min(max(by, 0), max(0, self.vh - height))
+        points = ui.round_rect_points(
+            bx, by, bx + width, by + height, ui.S(5)
+        )
+        self.canvas.coords(self._readout_bg, *points)
+        self.canvas.itemconfigure(self._readout_bg, state="normal")
+        self.canvas.coords(self._readout_text, bx + ui.S(6), by + ui.S(4))
+        self.canvas.tag_raise(self._readout_bg, self._border)
+        self.canvas.tag_raise(self._readout_text, self._readout_bg)
+
+    def _on_wheel(self, event):
+        if self.closed or self.state != STATE_LONG_PREVIEW:
+            return None
+        if self._long_base is None:
+            return "break"
+        max_scroll = max(0, self._long_base.height - self._long_view_h)
+        if max_scroll <= 0:
+            return "break"
+        delta = -1 if event.delta > 0 else 1
+        self._long_scroll = min(
+            max(0, self._long_scroll + delta * int(ui.S(90))), max_scroll
+        )
+        self._refresh_long()
+        return "break"
+
+    def _on_motion(self, event) -> None:
+        if self.closed or self.state in (STATE_LONG, STATE_LONG_PREVIEW):
+            return
+        x, y = self._point(event)
+        self._mouse = (x, y)
+        self._update_readout(x, y)
+        self._update_cursor(x, y)
+
+    def _update_cursor(self, x: int, y: int) -> None:
+        if self.tool == "text" and self.selection and self.selection.contains(x, y):
+            cursor = "xterm"
+        elif self.state in (STATE_EDIT, STATE_DRAWING) and self.selection:
+            handle = self.selection.handle_at(x, y, max(ui.S(7), 5))
+            if handle is not None:
+                cursor = SelectionRect.cursor_for_handle(handle)
+            elif self.selection.contains(x, y):
+                cursor = "crosshair" if self.tool else "fleur"
+            else:
+                cursor = "crosshair"
+        else:
+            cursor = "crosshair"
+        try:
+            self.canvas.configure(cursor=cursor)
+        except tk.TclError:
+            pass
+
+    def _on_right_click(self, _event=None) -> None:
+        if self.closed:
+            return
+        if self._text_entry is not None:
+            self._cancel_text()
+            return
+        if self._drawing:
+            self._cancel_drawing()
+            return
+        if self._long_active:
+            self._cancel_longshot()
+            return
+        self.close()
+
+    # --------------------------------------------------------------- toolbar
+    def _toolbar_work_bounds(self) -> tuple[int, int, int, int]:
+        bbox = self._screen_bbox()
+        if bbox is None:
+            bbox = (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh)
+        left, top, right, bottom = ui.work_area(bbox)
+        return left - self.vx, top - self.vy, right - self.vx, bottom - self.vy
+
+    def _show_toolbar(self) -> None:
+        if self.selection is None or self.mode != "wechat":
+            return
+        if self.state not in (STATE_EDIT, STATE_DRAWING):
+            self.toolbar.hide()
+            return
+        self.toolbar.place_for(
+            self.selection, self.vw, self.vh, self._toolbar_work_bounds()
+        )
+
+    def set_tool(self, tool: str | None) -> None:
+        if self.closed:
+            return
+        self.tool = tool
+        self.toolbar.set_tool(tool)
+        self._show_toolbar()
+        x, y = self._mouse
+        self._update_cursor(x, y)
+        self.focus_canvas()
+
+    def set_color(self, color: str) -> None:
+        self.color = color
+        self.toolbar.set_color(color)
+        self.focus_canvas()
+
+    def set_width(self, width: int) -> None:
+        self.line_width = width
+        self.toolbar.set_width(width)
+        self.focus_canvas()
+
+    def focus_canvas(self) -> None:
+        try:
+            if self.win.winfo_exists():
+                self.win.focus_force()
+                self.canvas.focus_set()
+        except tk.TclError:
+            pass
+
+    # --------------------------------------------------------------- drawing
+    def _start_drawing(self, x: int, y: int) -> None:
+        cx, cy = self._clamp_to_selection(x, y)
+        self._drawing = True
+        self._start = (cx, cy)
+        self._points = [(cx, cy)]
+        self.state = STATE_DRAWING
+        self.canvas.delete("preview")
+        self._preview()
+
+    def _on_drawing_motion(self, event) -> None:
+        x, y = self._point(event)
+        cx, cy = self._clamp_to_selection(x, y)
+        if self.tool == "pen" or self.tool == "mosaic":
+            self._points.append((cx, cy))
+        else:
+            self._points = [self._start, (cx, cy)]
+        self._preview()
+
+    def _brush_width(self) -> int:
+        return max(12, int(self.line_width) * 5)
+
+    def _preview(self) -> None:
+        self.canvas.delete("preview")
+        if not self._points:
+            return
+        width = max(1, int(self.line_width))
+        if self.tool == "pen":
+            pts = [v for point in self._points for v in point]
+            if len(pts) >= 4:
+                self.canvas.create_line(
+                    *pts,
+                    fill=self.color,
+                    width=width,
+                    smooth=True,
+                    tags="preview",
+                )
+        elif self.tool == "mosaic":
+            pts = [v for point in self._points for v in point]
+            if len(pts) >= 4:
+                self.canvas.create_line(
+                    *pts,
+                    fill="#7c828c",
+                    width=self._brush_width(),
+                    capstyle="round",
+                    smooth=True,
+                    tags="preview",
+                )
+        elif len(self._points) >= 2:
+            x0, y0 = self._points[0]
+            x1, y1 = self._points[-1]
+            if self.tool == "rect":
+                self.canvas.create_rectangle(
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    outline=self.color,
+                    width=width,
+                    tags="preview",
+                )
+            elif self.tool == "line":
+                self.canvas.create_line(
+                    x0,
+                    y0,
+                    x1,
+                    y0,
+                    fill=self.color,
+                    width=width,
+                    tags="preview",
+                )
+            elif self.tool == "arrow":
+                self.canvas.create_line(
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    fill=self.color,
+                    width=width,
+                    arrow="last",
+                    arrowshape=(max(8, width * 4), max(9, width * 5), max(4, width * 2)),
+                    tags="preview",
+                )
+        self.canvas.tag_raise("preview")
+
+    def _finish_drawing(self, x: int, y: int) -> None:
+        self._drawing = False
+        cx, cy = self._clamp_to_selection(x, y)
+        if self.tool != "pen" and self.tool != "mosaic":
+            self._points = [self._start, (cx, cy)]
+        else:
+            self._points.append((cx, cy))
+        ann = None
+        if self.tool == "pen":
+            if len(self._points) >= 2:
+                ann = Annotation("pen", list(self._points), self.color, self.line_width)
+        elif self.tool == "mosaic":
+            if self._points:
+                ann = Annotation(
+                    "mosaic_brush",
+                    list(self._points),
+                    self.color,
+                    self._brush_width(),
+                )
+        elif self.tool == "line":
+            x0, y0 = self._start
+            if abs(cx - x0) >= 3:
+                ann = Annotation("line", [(x0, y0), (cx, y0)], self.color, self.line_width)
+        elif self.tool == "arrow":
+            if math.hypot(cx - self._start[0], cy - self._start[1]) >= 3:
+                ann = Annotation(
+                    "arrow",
+                    [self._start, (cx, cy)],
+                    self.color,
+                    self.line_width,
+                )
+        elif self.tool == "rect":
+            if abs(cx - self._start[0]) >= 3 and abs(cy - self._start[1]) >= 3:
+                ann = Annotation(
+                    "rect", [self._start, (cx, cy)], self.color, self.line_width
+                )
+        self.canvas.delete("preview")
+        self._points = []
+        self.state = STATE_EDIT
+        if ann is not None:
+            self.annotations.append(ann)
+            self._snapshot()
+        self._refresh()
+        self._show_toolbar()
+        self.focus_canvas()
+
+    def _cancel_drawing(self) -> None:
+        self._drawing = False
+        self._points = []
+        self.canvas.delete("preview")
+        if self.state == STATE_DRAWING:
+            self.state = STATE_EDIT
+        self.focus_canvas()
+
+    # ------------------------------------------------------------------ text
+    def _open_text(self, point: tuple[float, float]) -> None:
+        if self._text_entry is not None:
+            self._commit_text()
+        font_px = max(16, min(48, int(min(self.vw, self.vh) * 0.025)))
+        size = max(9, int(font_px / max(1, ui.SCALE)))
+        x, y = point
+        entry = tk.Entry(
+            self.canvas,
+            font=ui.font(size),
+            bg="#fffdf5",
+            fg=self.color if self.color != "#ffffff" else "#222222",
+            insertbackground="#222222",
+            relief="flat",
+            bd=0,
+            highlightthickness=2,
+            highlightbackground=self.color,
+            highlightcolor=self.color,
+        )
+        width = ui.S(190)
+        x = min(x, max(0, self.vw - width - 2))
+        y = min(y, max(0, self.vh - ui.S(30)))
+        entry.place(x=int(x), y=int(y), width=width)
+        entry.bind("<Return>", self._text_enter)
+        entry.bind("<KP_Enter>", self._text_enter)
+        entry.bind("<Escape>", self._text_escape)
+        entry.bind("<FocusOut>", lambda _e: self._commit_text())
+        self._text_entry = entry
+        self._text_point = (x, y, font_px)
+        self._text_cancel = False
+        entry.focus_set()
+
+    def _text_enter(self, _event=None):
+        self._commit_text()
+        return "break"
+
+    def _text_escape(self, _event=None):
+        self._cancel_text()
+        return "break"
+
+    def _commit_text(self) -> None:
+        entry = self._text_entry
+        if entry is None or self._text_cancel:
+            return
+        text = entry.get().strip()
+        point = self._text_point
+        self._text_entry = None
+        try:
+            entry.destroy()
+        except tk.TclError:
+            pass
+        if text and point is not None:
+            self.annotations.append(
+                Annotation(
+                    "text",
+                    [(point[0], point[1])],
+                    self.color,
+                    self.line_width,
+                    text=text,
+                    font_size=point[2],
+                )
+            )
+            self._snapshot()
+            self._refresh()
+        self.focus_canvas()
+
+    def _cancel_text(self) -> None:
+        entry = self._text_entry
+        self._text_cancel = True
+        self._text_entry = None
+        self._text_point = None
+        if entry is not None:
+            try:
+                entry.destroy()
+            except tk.TclError:
+                pass
+        self.focus_canvas()
+
+    # -------------------------------------------------------------- history
+    def _snapshot(self) -> None:
+        self.history = self.history[: self.history_index + 1]
+        self.history.append(
+            [
+                Annotation(
+                    item.kind,
+                    list(item.points),
+                    item.color,
+                    item.width,
+                    item.text,
+                    item.font_size,
+                )
+                for item in self.annotations
+            ]
+        )
+        if len(self.history) > 100:
+            self.history = self.history[-100:]
+        self.history_index = len(self.history) - 1
+        self._update_history()
+
+    def _update_history(self) -> None:
+        self.toolbar.set_history(
+            self.history_index > 0,
+            self.history_index < len(self.history) - 1,
+        )
+
+    def _undo(self) -> None:
+        if self._text_entry is not None:
+            self._commit_text()
+        if self.history_index <= 0:
+            return
+        self.history_index -= 1
+        self.annotations = [
+            Annotation(
+                item.kind,
+                list(item.points),
+                item.color,
+                item.width,
+                item.text,
+                item.font_size,
+            )
+            for item in self.history[self.history_index]
+        ]
+        self._refresh()
+        self._update_history()
+        self.focus_canvas()
+
+    def _redo(self) -> None:
+        if self._text_entry is not None:
+            self._commit_text()
+        if self.history_index >= len(self.history) - 1:
+            return
+        self.history_index += 1
+        self.annotations = [
+            Annotation(
+                item.kind,
+                list(item.points),
+                item.color,
+                item.width,
+                item.text,
+                item.font_size,
+            )
+            for item in self.history[self.history_index]
+        ]
+        self._refresh()
+        self._update_history()
+        self.focus_canvas()
+
+    def undo(self) -> None:
+        self._undo()
+
+    def redo(self) -> None:
+        self._redo()
+
+    def _undo_shortcut(self):
+        if self._text_entry is not None:
+            return None
+        self._undo()
+        return "break"
+
+    def _redo_shortcut(self):
+        if self._text_entry is not None:
+            return None
+        self._redo()
+        return "break"
+
+    # --------------------------------------------------------------- output
+    def _final_image(self) -> Image.Image:
+        if self.state == STATE_LONG_PREVIEW and self._long_image is not None:
+            return render_annotations(self._long_image, self.annotations)
+        sel = self.selection
+        if sel is None:
+            return self.shot.copy()
+        x0, y0, x1, y1 = sel.box()
+        crop = self.shot.crop((x0, y0, x1, y1))
+        return render_annotations(crop, self.annotations, origin=(x0, y0))
+
+    def _screen_bbox(self) -> tuple[int, int, int, int] | None:
+        if self.selection is None:
+            return None
+        x0, y0, x1, y1 = self.selection.box()
+        return self.vx + x0, self.vy + y0, self.vx + x1, self.vy + y1
+
+    def confirm(self) -> None:
+        if self.closed or self.state in (STATE_IDLE, STATE_SELECTING, STATE_LONG):
+            return
+        if self._text_entry is not None:
+            self._commit_text()
+        image = self._final_image()
+        if ui.set_clipboard_image(image):
+            self._finish("copied", image)
+        else:
+            messagebox.showerror(
+                "复制失败",
+                "剪贴板可能被其他程序占用，请重试。",
+                parent=self.win,
+            )
+
+    def save(self) -> None:
+        if self.closed or self.state in (STATE_IDLE, STATE_SELECTING, STATE_LONG):
+            return
+        if self._text_entry is not None:
+            self._commit_text()
+        image = self._final_image()
+        name = f"秒取截图_{datetime.now():%Y%m%d_%H%M%S}.png"
+        path = filedialog.asksaveasfilename(
+            parent=self.win,
+            title="保存截图",
+            initialfile=name,
+            defaultextension=".png",
+            filetypes=[("PNG 图片", "*.png"), ("JPEG 图片", "*.jpg;*.jpeg")],
+        )
+        if not path:
+            return
+        try:
+            if path.lower().endswith((".jpg", ".jpeg")):
+                image.convert("RGB").save(path, quality=95)
+            else:
+                image.save(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("保存失败", str(exc), parent=self.win)
+            return
+        self._finish("saved", image)
+
+    def pin(self) -> None:
+        if self.closed or self.state in (STATE_IDLE, STATE_SELECTING, STATE_LONG):
+            return
+        image = self._final_image()
+        PinWindow(self.root, image)
+        self._finish("pinned", image)
+
+    def _save_shortcut(self):
+        if self._text_entry is not None:
+            return None
+        self.save()
+        return "break"
+
+    def _longshot_shortcut(self):
+        if self._text_entry is not None:
+            return None
+        self.longshot()
+        return "break"
+
+    def _on_enter(self, _event=None):
+        if self._text_entry is not None:
+            self._commit_text()
+            return "break"
+        self.confirm()
+        return "break"
+
+    def _on_ctrl_c(self, _event=None):
+        if self._text_entry is not None:
+            return None
+        self.confirm()
+        return "break"
+
+    def _on_escape(self, _event=None):
+        if self._text_entry is not None:
+            self._cancel_text()
+            return "break"
+        if self._drawing:
+            self._cancel_drawing()
+            return "break"
+        if self._long_active:
+            self._cancel_longshot()
+            return "break"
+        self.close()
+        return "break"
+
+    # ------------------------------------------------------------------ OCR
+    def extract_text(self) -> None:
+        if self.closed or self.selection is None:
+            return
+        if self._panel is not None:
+            self._panel.win.lift()
+            return
+        self._open_panel()
+
+    def _open_panel(self, text: str | None = None) -> None:
+        bbox = self._screen_bbox() or (0, 0, 0, 0)
+        panel = OcrPanel(
+            self.win,
+            bbox,
+            on_close=self._panel_closed,
+            on_retry=self._ocr_selection,
+            on_translate=self._translate_text,
+        )
+        self._panel = panel
+        if text:
+            panel.set_text(text, "")
+        else:
+            self._ocr_selection()
+
+    def _panel_closed(self, panel) -> None:
+        if self._panel is panel:
+            self._panel = None
+            self._ocr_token += 1
+            self._translate_token += 1
+            self.focus_canvas()
+
+    def _close_panel(self) -> None:
+        panel = self._panel
+        self._panel = None
+        self._ocr_token += 1
+        self._translate_token += 1
+        if panel is not None:
+            panel.close()
+
+    def _ocr_selection(self) -> None:
+        if self.closed or self.selection is None:
+            return
+        panel = self._panel
+        if panel is None:
+            return
+        self._ocr_token += 1
+        token = self._ocr_token
+        x0, y0, x1, y1 = self.selection.box()
+        image = self.shot.crop((x0, y0, x1, y1)).copy()
+        panel.set_status(
+            "识别中…" if self.engine.ready else "正在加载 OCR 模型…"
+        )
+        threading.Thread(
+            target=self._ocr_job,
+            args=(token, image),
+            daemon=True,
+            name="overlay-ocr",
+        ).start()
+
+    def _ocr_job(self, token: int, image: Image.Image) -> None:
+        try:
+            text, elapsed, rows = self.engine.recognize(image)
+            self._worker.put(("ocr", token, text, elapsed, rows, None))
+        except Exception as exc:  # noqa: BLE001
+            self._worker.put(("ocr", token, "", 0.0, 0, str(exc)))
+
+    def _translate_text(self, text: str, target: str) -> None:
+        url = (getattr(self.cfg, "translate_url", "") or "").strip()
+        if not url:
+            parent = self._panel.win if self._panel is not None else self.win
+            messagebox.showinfo(
+                "翻译服务未配置",
+                "请在托盘菜单 → 设置中填写 LibreTranslate 兼容的服务地址。\n"
+                "翻译会把识别文字发送到该服务；留空则完全离线。",
+                parent=parent,
+            )
+            return
+        key = getattr(self.cfg, "translate_key", "") or ""
+        self._translate_token += 1
+        token = self._translate_token
+        if self._panel is not None:
+            self._panel.set_status("翻译中…")
+        threading.Thread(
+            target=self._translate_job,
+            args=(token, text, target, url, key),
+            daemon=True,
+            name="overlay-translate",
+        ).start()
+
+    def _translate_job(self, token, text, target, url, key) -> None:
+        try:
+            from .translate import translate
+
+            result = translate(text, target, url, key)
+            self._worker.put(("translate", token, result, None))
+        except Exception as exc:  # noqa: BLE001
+            self._worker.put(("translate", token, "", str(exc)))
+
+    # --------------------------------------------------------------- redact
+    def auto_redact(self) -> None:
+        if self.closed or self.selection is None or self._redact_running:
+            return
+        self._redact_running = True
+        x0, y0, x1, y1 = self.selection.box()
+        image = self.shot.crop((x0, y0, x1, y1)).copy()
+        self._show_toast("正在检测手机号/证件/银行卡/邮箱/人脸…")
+        threading.Thread(
+            target=self._redact_job,
+            args=(image, (x0, y0)),
+            daemon=True,
+            name="overlay-redact",
+        ).start()
+
+    def _redact_job(self, image: Image.Image, origin: tuple[int, int]) -> None:
+        try:
+            from .redact import find_sensitive_boxes
+
+            page = self.engine.analyze(image)
+            boxes = find_sensitive_boxes(page, image)
+            self._worker.put(("redact", boxes, origin, None))
+        except Exception as exc:  # noqa: BLE001
+            self._worker.put(("redact", [], origin, str(exc)))
+
+    # -------------------------------------------------------------- longshot
+    def longshot(self) -> None:
+        if self.closed or self.selection is None or self._long_active:
+            return
+        if self.state not in (STATE_EDIT, STATE_DRAWING):
+            return
+        log.info(
+            "longshot start excluded=%s bbox=%s",
+            self._capture_excluded,
+            self._screen_bbox(),
+        )
+        if self._text_entry is not None:
+            self._commit_text()
+        self._cancel_drawing()
+        self._close_panel()
+        self.toolbar.hide()
+        self._hide_hint()
+        self._long_active = True
+        self._long_frames = []
+        self._long_last = None
+        self._long_key_state = {VK_F8: False, VK_F9: False}
+        self._long_tick_count = 0
+        self._long_target_hwnd = None
+        self.state = STATE_LONG
+        self._refresh()
+        self._set_click_through(True)
+        if not self._capture_excluded:
+            self._long_hidden = True
+            self.win.withdraw()
+        self._show_long_hint()
+        self._activate_selection_target()
+        self.win.attributes("-topmost", True)
+        self.win.lift()
+        self._long_capture_tick()
+
+    def _show_long_hint(self) -> None:
+        bbox = self._screen_bbox() or (0, 0, 0, 0)
+        left, top, right, bottom = ui.work_area(bbox)
+        width, height = ui.S(360), ui.S(40)
+        x = bbox[0]
+        y = bbox[3] + ui.S(12)
+        if y + height > bottom:
+            y = bbox[1] - height - ui.S(12)
+        x = min(max(x, left + ui.S(8)), max(left + ui.S(8), right - width - ui.S(8)))
+        y = min(max(y, top + ui.S(8)), max(top + ui.S(8), bottom - height - ui.S(8)))
+
+        hint = tk.Toplevel(self.root)
+        hint.overrideredirect(True)
+        hint.attributes("-topmost", True)
+        hint.configure(bg="#111315")
+        hint.geometry(f"{width}x{height}+{x}+{y}")
+        frame = tk.Frame(hint, bg="#111315")
+        frame.pack(fill="both", expand=True, padx=ui.S(8), pady=ui.S(4))
+        self._long_label = tk.Label(
+            frame,
+            text="滚动鼠标滚轮 · 已捕获 0 帧",
+            bg="#111315",
+            fg="#ffffff",
+            font=ui.font(10),
+            anchor="w",
+        )
+        self._long_label.pack(side="left", fill="x", expand=True)
+        for text, command, color in (
+            ("取消", self._cancel_longshot, "#33373d"),
+            ("完成", self._finish_longshot, "#07c160"),
+        ):
+            tk.Button(
+                frame,
+                text=text,
+                command=command,
+                font=ui.font(10),
+                bg=color,
+                fg="#ffffff",
+                activebackground="#4a4f57",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                padx=ui.S(8),
+                pady=ui.S(2),
+                cursor="hand2",
+                highlightthickness=0,
+                takefocus=0,
+            ).pack(side="right", padx=(ui.S(4), 0))
+        hint.deiconify()
+        hint.lift()
+        self._long_hint = hint
+        self._set_capture_excluded_window(hint)
+        log.info("longshot hint shown at %s,%s", x, y)
+
+    def _long_capture_tick(self) -> None:
+        self._long_tick_job = None
+        if not self._long_active or self.closed:
+            return
+        f8 = _key_down(VK_F8)
+        f9 = _key_down(VK_F9)
+        if f8 and not self._long_key_state[VK_F8]:
+            self._finish_longshot()
+            return
+        if f9 and not self._long_key_state[VK_F9]:
+            self._cancel_longshot()
+            return
+        self._long_key_state[VK_F8] = f8
+        self._long_key_state[VK_F9] = f9
+
+        # Sample the finish/cancel keys often (50 ms) but only grab a frame
+        # every fifth tick, so a quick F8/F9 tap is not missed.
+        capture = self._long_tick_count % 5 == 0
+        self._long_tick_count += 1
+        if capture:
+            frame = self._grab_frame()
+            if frame is not None:
+                self._show_live_frame(frame)
+                duplicate = False
+                if self._long_last is not None:
+                    import numpy as np
+
+                    a = np.asarray(self._long_last, dtype=np.int16)
+                    b = np.asarray(frame, dtype=np.int16)
+                    if a.shape == b.shape:
+                        duplicate = float(np.abs(a - b).mean()) < 0.8
+                if not duplicate:
+                    self._long_frames.append(frame)
+                    self._long_last = frame
+                    if self._long_label is not None:
+                        try:
+                            self._long_label.configure(
+                                text=f"滚动鼠标滚轮 · 已捕获 {len(self._long_frames)} 帧"
+                            )
+                        except tk.TclError:
+                            pass
+        if len(self._long_frames) >= 120:
+            self._finish_longshot()
+            return
+        self._long_tick_job = self.win.after(50, self._long_capture_tick)
+
+    def _show_live_frame(self, frame: Image.Image) -> None:
+        """Update the bright selection hole with the live scrolled content."""
+        if self.closed or self.state != STATE_LONG or self.selection is None:
+            return
+        try:
+            self._photo_sel = ImageTk.PhotoImage(frame)
+            self.canvas.itemconfigure(
+                self._selection_item, image=self._photo_sel, state="normal"
+            )
+            sel = self.selection
+            self.canvas.coords(self._selection_item, sel.x0, sel.y0)
+            for item in (
+                self._border,
+                *self._handles,
+                self._badge_bg,
+                self._badge_text,
+                self._readout_bg,
+                self._readout_text,
+            ):
+                self.canvas.tag_raise(item)
+        except tk.TclError:
+            pass
+
+    def _grab_frame(self) -> Image.Image | None:
+        bbox = self._screen_bbox()
+        if bbox is None:
+            return None
+        try:
+            return ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+        except Exception:
+            return None
+
+    def _finish_longshot(self) -> None:
+        if not self._long_active:
+            return
+        self._long_active = False
+        if self._long_tick_job is not None:
+            try:
+                self.win.after_cancel(self._long_tick_job)
+            except tk.TclError:
+                pass
+            self._long_tick_job = None
+        frames = self._long_frames
+        self._long_frames = []
+        log.info("longshot finish frames=%s", len(frames))
+        if len(frames) >= 2:
+            self._show_progress("正在拼接长图，请稍候…")
+        self._destroy_long_hint()
+        self._restore_after_long()
+        if len(frames) < 2:
+            self._hide_progress()
+            self.state = STATE_EDIT
+            self._refresh()
+            self._show_toast("未捕获到滚动内容")
+            return
+        self._long_stitching = True
+        self.state = STATE_LONG
+        threading.Thread(
+            target=self._stitch_job,
+            args=(list(frames),),
+            daemon=True,
+            name="overlay-stitch",
+        ).start()
+
+    def _stitch_job(self, frames) -> None:
+        try:
+            import time
+
+            started = time.perf_counter()
+            from .longshot import stitch_frames
+
+            image = stitch_frames(frames)
+            log.info(
+                "longshot stitched %sx%s in %.2fs",
+                image.width,
+                image.height,
+                time.perf_counter() - started,
+            )
+            self._worker.put(("long", image, None))
+        except Exception as exc:  # noqa: BLE001
+            self._worker.put(("long", None, str(exc)))
+
+    def _cancel_longshot(self) -> None:
+        if not self._long_active:
+            return
+        log.info("longshot cancelled")
+        self._long_active = False
+        if self._long_tick_job is not None:
+            try:
+                self.win.after_cancel(self._long_tick_job)
+            except tk.TclError:
+                pass
+            self._long_tick_job = None
+        self._destroy_long_hint()
+        self._restore_after_long()
+        self.state = STATE_EDIT
+        self._refresh()
+        self._show_toolbar()
+        self._show_toast("已取消滚动截图")
+        self.focus_canvas()
+
+    def _bring_to_front(self) -> None:
+        """Take the OS foreground back from the window that was scrolling."""
+        try:
+            user32 = ctypes.windll.user32
+            user32.BringWindowToTop.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+
+            hwnd = _root_hwnd(self.win)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            log.debug("could not take the foreground", exc_info=True)
+        try:
+            self.win.focus_force()
+            self.canvas.focus_set()
+        except tk.TclError:
+            pass
+
+    def _restore_after_long(self) -> None:
+        self._set_click_through(False)
+        if self._long_hidden:
+            self._long_hidden = False
+            try:
+                self.win.deiconify()
+            except tk.TclError:
+                pass
+        try:
+            self.win.lift()
+        except tk.TclError:
+            pass
+        self._bring_to_front()
+
+    def _destroy_long_hint(self) -> None:
+        hint = self._long_hint
+        self._long_hint = None
+        self._long_label = None
+        if hint is not None:
+            try:
+                hint.destroy()
+            except tk.TclError:
+                pass
+
+    def _enter_long_preview(self, image: Image.Image) -> None:
+        self._hide_progress()
+        log.info("long preview entered %sx%s", image.width, image.height)
+        self._long_image = image.convert("RGB")
+        self.annotations = []
+        self.history = [[]]
+        self.history_index = 0
+        left, top, right, bottom = ui.work_area(self._screen_bbox() or (0, 0, 0, 0))
+        max_w = max(ui.S(200), (right - left) - ui.S(80))
+        max_h = max(ui.S(160), (bottom - top) - ui.S(140))
+        self._long_scale = min(1.0, max_w / image.width)
+        display_w = max(1, int(image.width * self._long_scale))
+        display_h = max(1, int(image.height * self._long_scale))
+        self._long_base = image.resize(
+            (display_w, display_h), Image.Resampling.LANCZOS
+        )
+        self._long_view_h = min(display_h, max_h)
+        self._long_scroll = 0
+        self._long_photo = None
+        self._long_offset = (
+            left + ((right - left) - display_w) // 2,
+            top + ((bottom - top) - self._long_view_h) // 2,
+        )
+        self.state = STATE_LONG_PREVIEW
+        self.toolbar.set_tool(None)
+        self.toolbar.set_drawing_enabled(False)
+        self.toolbar.set_history(False, False)
+        self._refresh()
+        hint = " · 滚轮查看" if display_h > self._long_view_h else ""
+        self._show_toast(
+            f"长图已生成：{image.width} × {image.height} 像素{hint}",
+            3500,
+        )
+        self._bring_to_front()
+
+    def _refresh_long(self) -> None:
+        if self._long_base is None:
+            return
+        max_scroll = max(0, self._long_base.height - self._long_view_h)
+        self._long_scroll = min(max(0, self._long_scroll), max_scroll)
+        visible = self._long_base.crop(
+            (
+                0,
+                self._long_scroll,
+                self._long_base.width,
+                self._long_scroll + self._long_view_h,
+            )
+        )
+        self._long_photo = ImageTk.PhotoImage(visible)
+        self.canvas.itemconfigure(
+            self._selection_item, image=self._long_photo, state="normal"
+        )
+        x, y = self._long_offset
+        self.canvas.coords(self._selection_item, x, y)
+        for item in (
+            self._border,
+            *self._handles,
+            self._badge_bg,
+            self._badge_text,
+            self._readout_bg,
+            self._readout_text,
+        ):
+            self.canvas.itemconfigure(item, state="hidden")
+        self.canvas.tag_raise(self._selection_item)
+        bounds = SelectionRect(
+            x,
+            y,
+            x + int(self._long_base.width),
+            y + int(self._long_view_h),
+        )
+        self.toolbar.place_for(
+            bounds, self.vw, self.vh, self._toolbar_work_bounds()
+        )
+
+    # --------------------------------------------------------------- helpers
+    def _show_toast(self, text: str, duration: int = 2200) -> None:
+        if self.closed:
+            return
+        if self._toast_job is not None:
+            try:
+                self.win.after_cancel(self._toast_job)
+            except tk.TclError:
+                pass
+            self._toast_job = None
+        self.canvas.itemconfigure(self._toast_text, text=text, state="normal")
+        bbox = self.canvas.bbox(self._toast_text)
+        if not bbox:
+            return
+        width = bbox[2] - bbox[0] + ui.S(20)
+        height = bbox[3] - bbox[1] + ui.S(10)
+        x = (self.vw - width) // 2
+        y = ui.S(18)
+        points = ui.round_rect_points(x, y, x + width, y + height, ui.S(7))
+        self.canvas.coords(self._toast_bg, *points)
+        self.canvas.itemconfigure(self._toast_bg, state="normal")
+        self.canvas.coords(self._toast_text, x + ui.S(10), y + ui.S(5))
+        self.canvas.tag_raise(self._toast_bg)
+        self.canvas.tag_raise(self._toast_text)
+        self._toast_job = self.win.after(duration, self._hide_toast)
+
+    def _hide_toast(self) -> None:
+        self._toast_job = None
+        try:
+            self.canvas.itemconfigure(self._toast_bg, state="hidden")
+            self.canvas.itemconfigure(self._toast_text, state="hidden")
+        except tk.TclError:
+            pass
+
+    def _show_progress(self, text: str) -> None:
+        if self.closed:
+            return
+        self.canvas.itemconfigure(self._progress_text, text=text, state="normal")
+        bbox = self.canvas.bbox(self._progress_text)
+        if not bbox:
+            return
+        width = bbox[2] - bbox[0] + ui.S(44)
+        height = bbox[3] - bbox[1] + ui.S(28)
+        x = (self.vw - width) // 2
+        y = (self.vh - height) // 2
+        points = ui.round_rect_points(x, y, x + width, y + height, ui.S(9))
+        self.canvas.coords(self._progress_bg, *points)
+        self.canvas.itemconfigure(self._progress_bg, state="normal")
+        self.canvas.coords(self._progress_text, self.vw // 2, self.vh // 2)
+        self.canvas.tag_raise(self._progress_bg)
+        self.canvas.tag_raise(self._progress_text)
+
+    def _hide_progress(self) -> None:
+        try:
+            self.canvas.itemconfigure(self._progress_bg, state="hidden")
+            self.canvas.itemconfigure(self._progress_text, state="hidden")
+        except tk.TclError:
+            pass
+
+    def _set_capture_excluded(self) -> None:
+        if self._set_capture_excluded_window(self.win):
+            self._capture_excluded = True
+
+    def _set_capture_excluded_window(self, window: tk.Misc) -> bool:
+        try:
+            user32 = ctypes.windll.user32
+            user32.SetWindowDisplayAffinity.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+            ]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            hwnd = _root_hwnd(window)
+            return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
+        except Exception:
+            return False
+
+    def _activate_selection_target(self) -> None:
+        """Focus the window inside the selection, not the layer under the cursor."""
+        sel = self.selection
+        if sel is None:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            user32.WindowFromPoint.argtypes = [wintypes.POINT]
+            user32.WindowFromPoint.restype = wintypes.HWND
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            point = wintypes.POINT(
+                self.vx + (sel.x0 + sel.x1) // 2,
+                self.vy + (sel.y0 + sel.y1) // 2,
+            )
+            hwnd = user32.WindowFromPoint(point)
+            if not hwnd:
+                return
+            target = user32.GetAncestor(hwnd, 2)
+            if not target or int(target) == _root_hwnd(self.win):
+                return
+            user32.SetForegroundWindow(target)
+            self._long_target_hwnd = int(target)
+            log.info("longshot target activated bbox=%s", self._screen_bbox())
+        except Exception:
+            log.debug("could not activate the selected window", exc_info=True)
+
+    def _set_click_through(self, enabled: bool) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_longlong
+            user32.SetWindowLongPtrW.argtypes = [
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_longlong,
+            ]
+            user32.SetWindowLongPtrW.restype = ctypes.c_longlong
+            user32.SetLayeredWindowAttributes.argtypes = [
+                wintypes.HWND,
+                wintypes.COLORREF,
+                wintypes.BYTE,
+                wintypes.DWORD,
+            ]
+            user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+            hwnd = _root_hwnd(self.win)
+            gwl_exstyle = -20
+            ws_ex_layered = 0x00080000
+            ws_ex_transparent = 0x00000020
+            if enabled:
+                if self._orig_exstyle is None:
+                    self._orig_exstyle = int(
+                        user32.GetWindowLongPtrW(hwnd, gwl_exstyle)
+                    )
+                style = self._orig_exstyle | ws_ex_layered | ws_ex_transparent
+                user32.SetWindowLongPtrW(hwnd, gwl_exstyle, style)
+                user32.SetLayeredWindowAttributes(hwnd, 0, 255, 0x2)
+            elif self._orig_exstyle is not None:
+                user32.SetWindowLongPtrW(
+                    hwnd, gwl_exstyle, int(self._orig_exstyle)
+                )
+                self._orig_exstyle = None
+        except Exception:
+            log.debug("click-through unavailable", exc_info=True)
+
+    # ---------------------------------------------------------------- worker
+    def _poll_worker(self) -> None:
+        if self.closed:
+            return
+        try:
+            while True:
+                event = self._worker.get_nowait()
+                kind = event[0]
+                if kind == "ocr":
+                    _, token, text, elapsed, rows, error = event
+                    if token != self._ocr_token or self._panel is None:
+                        continue
+                    if error:
+                        self._panel.set_status("识别失败")
+                        messagebox.showerror(
+                            "识别失败", error, parent=self._panel.win
+                        )
+                    else:
+                        self._panel.set_text(
+                            text, f"{rows} 行 · {elapsed / 1000:.2f} 秒"
+                        )
+                elif kind == "redact":
+                    _, boxes, origin, error = event
+                    self._redact_running = False
+                    if error:
+                        messagebox.showerror(
+                            "一键打码失败", error, parent=self.win
+                        )
+                        self._show_toast("一键打码失败")
+                        continue
+                    if not boxes:
+                        self._show_toast("未发现可自动打码的号码/证件/邮箱/人脸")
+                        continue
+                    ox, oy = origin
+                    for item in boxes:
+                        box = getattr(item, "box", item)
+                        x0, y0, x1, y1 = box
+                        self.annotations.append(
+                            Annotation(
+                                "mosaic",
+                                [
+                                    (ox + x0, oy + y0),
+                                    (ox + x1, oy + y1),
+                                ],
+                                self.color,
+                                self.line_width,
+                            )
+                        )
+                    self._snapshot()
+                    self._refresh()
+                    self._show_toast(f"已自动打码 {len(boxes)} 处")
+                elif kind == "translate":
+                    _, token, text, error = event
+                    if token != self._translate_token:
+                        continue
+                    if error:
+                        if self._panel is not None:
+                            self._panel.set_status("翻译失败")
+                        messagebox.showerror(
+                            "翻译失败",
+                            error,
+                            parent=self._panel.win if self._panel else self.win,
+                        )
+                    else:
+                        if self._panel is not None:
+                            self._panel.set_status("翻译完成")
+                        TranslateWindow(self.win, text)
+                elif kind == "long":
+                    _, image, error = event
+                    self._long_stitching = False
+                    self._hide_progress()
+                    if self.closed:
+                        continue
+                    if error or image is None:
+                        self.state = STATE_EDIT
+                        self._refresh()
+                        self._show_toolbar()
+                        messagebox.showerror(
+                            "长截图失败",
+                            error or "没有可拼接的内容",
+                            parent=self.win,
+                        )
+                        continue
+                    self._enter_long_preview(image)
+        except queue.Empty:
+            pass
+        self._poll_job = self.win.after(80, self._poll_worker)
+
+    # ------------------------------------------------------------------ mode
+    def _handoff(self) -> None:
+        sel = self.selection
+        if sel is None:
+            self.close()
+            return
+        crop = self.shot.crop(sel.box())
+        if self.mode == "copy":
+            if ui.set_clipboard_image(crop):
+                self._finish("copied", crop)
+            else:
+                self._finish("copy_failed", crop)
+        else:
+            self._finish("ocr", crop)
+
+    def _enter_edit(self, initial_text: str = "") -> None:
+        if self.mode != "wechat" or self.selection is None:
+            return
+        self.state = STATE_EDIT
+        self._hide_hint()
+        self.toolbar.set_tool(self.tool)
+        self._show_toolbar()
+        self._refresh()
+        self._update_history()
+        self.focus_canvas()
+        if initial_text.strip():
+            self.win.after(120, lambda: self._open_initial_text(initial_text))
+
+    def _open_initial_text(self, text: str) -> None:
+        if self.closed or self._panel is not None:
+            return
+        self._open_panel(text)
+
+    # ----------------------------------------------------------------- close
+    def _finish(self, action: str, image: Image.Image | None) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        bbox = self._screen_bbox()
+        shot = self.shot
+        log.info("overlay finished action=%s", action)
+        for attr in ("_poll_job", "_refresh_job", "_long_tick_job", "_toast_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.win.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._long_active = False
+        self._destroy_long_hint()
+        panel = self._panel
+        self._panel = None
+        if panel is not None:
+            panel.close()
+        if self._text_entry is not None:
+            try:
+                self._text_entry.destroy()
+            except tk.TclError:
+                pass
+            self._text_entry = None
+        try:
+            self.toolbar.destroy()
+        except tk.TclError:
+            pass
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if self.on_done is not None:
+            try:
+                self.on_done(action, image, bbox, shot)
+            except Exception:
+                log.exception("capture overlay callback failed")
+
+    def close(self) -> None:
+        self._finish("closed", None)
+
+    def cancel(self) -> None:
+        self.close()
+
+

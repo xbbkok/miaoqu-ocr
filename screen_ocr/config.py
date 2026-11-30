@@ -15,9 +15,10 @@ class Config:
     hotkey: str = "F4"
     auto_copy: bool = True
     ocr_enabled: bool = True
-    after_capture: str = "ocr"  # ocr | editor | copy
+    after_capture: str = "wechat"  # wechat | ocr | copy
     translate_url: str = ""
     translate_key: str = ""
+    mode_version: int = 2
 
 
 def config_path() -> Path:
@@ -38,12 +39,25 @@ def load_config() -> Config:
             cfg.translate_url = data["translate_url"].strip()
         if isinstance(data.get("translate_key"), str):
             cfg.translate_key = data["translate_key"]
+
+        version = data.get("mode_version")
+        if not isinstance(version, int):
+            version = 0
         mode = data.get("after_capture")
-        if mode in ("ocr", "editor", "copy"):
+        if mode not in ("wechat", "ocr", "editor", "copy"):
+            enabled = data.get("ocr_enabled")
+            mode = ("ocr" if enabled else "copy") if isinstance(enabled, bool) else None
+        if mode == "editor":
+            mode = "wechat"
+        # One-time upgrade from the old OCR-first layout.  "copy" stays as it is,
+        # and users who already run mode_version >= 2 keep an explicit "ocr".
+        if version < 2 and mode == "ocr":
+            mode = "wechat"
+        if mode is not None:
             cfg.after_capture = mode
-        elif isinstance(data.get("ocr_enabled"), bool):
-            cfg.after_capture = "ocr" if data["ocr_enabled"] else "copy"
         cfg.ocr_enabled = cfg.after_capture != "copy"
+        if version < 2:
+            save_config(cfg)
         return cfg
     except Exception:
         return Config()

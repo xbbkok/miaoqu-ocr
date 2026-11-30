@@ -103,24 +103,24 @@ class SettingsWindow:
             anchor="w",
             cursor="hand2",
         )
+        self.wechat_radio = tk.Radiobutton(
+            outer,
+            text="微信式截图（框选后显示工具条）",
+            variable=self.mode_var,
+            value="wechat",
+            command=self._mode_changed,
+            **radio_style,
+        )
+        self.wechat_radio.pack(anchor="w", pady=(ui.S(6), 0))
         self.ocr_radio = tk.Radiobutton(
             outer,
-            text="识别文字（OCR 结果窗）",
+            text="识别文字（框选后直接 OCR）",
             variable=self.mode_var,
             value="ocr",
             command=self._mode_changed,
             **radio_style,
         )
-        self.ocr_radio.pack(anchor="w", pady=(ui.S(6), 0))
-        self.editor_radio = tk.Radiobutton(
-            outer,
-            text="标注编辑（矩形/箭头/文字/长截图/保存）",
-            variable=self.mode_var,
-            value="editor",
-            command=self._mode_changed,
-            **radio_style,
-        )
-        self.editor_radio.pack(anchor="w", pady=(ui.S(4), 0))
+        self.ocr_radio.pack(anchor="w", pady=(ui.S(4), 0))
         self.shot_radio = tk.Radiobutton(
             outer,
             text="仅截图，自动复制图片到剪贴板",
@@ -133,11 +133,13 @@ class SettingsWindow:
 
         self.mode_hint = tk.Label(
             outer,
-            text="OCR：识别后显示文本；标注编辑：进入微信式工具栏；仅截图：直接复制图片。",
+            text="微信式：框选后直接出现工具条，Enter 复制、Esc 退出。",
             bg=ui.BG,
             fg=ui.MUTED,
             font=ui.font(11),
             anchor="w",
+            justify="left",
+            wraplength=ui.S(480),
         )
         self.mode_hint.pack(fill="x", pady=(ui.S(6), 0))
 
@@ -269,9 +271,10 @@ class SettingsWindow:
             fg=ui.TEXT if ocr else ui.MUTED,
             cursor="hand2" if ocr else "arrow",
         )
-        if self.mode_var.get() == "editor":
+        if self.mode_var.get() == "wechat":
             self.mode_hint.configure(
-                text="标注编辑：框选后进入编辑器，可标注、长截图、打码、保存/复制。"
+                text="微信式：框选后留在遮罩内，工具条贴着选区；"
+                "可移动/缩放选区、标注、长截图、打码，Enter 复制、Esc 退出。"
             )
         elif self.mode_var.get() == "copy":
             self.mode_hint.configure(
@@ -279,7 +282,7 @@ class SettingsWindow:
             )
         else:
             self.mode_hint.configure(
-                text="OCR：框选后显示识别结果，可在结果窗点击“标注编辑”进入编辑器。"
+                text="OCR：框选后显示识别结果；可在结果窗点击“标注编辑”进入微信式编辑器。"
             )
 
     # --------------------------------------------------------------- save

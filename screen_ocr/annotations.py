@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -27,7 +27,7 @@ PALETTE = [
 
 @dataclass
 class Annotation:
-    kind: str  # rect, line, arrow, pen, text, mosaic
+    kind: str  # rect, line, arrow, pen, text, mosaic, mosaic_brush
     points: list[tuple[float, float]] = field(default_factory=list)
     color: str = PALETTE[0]
     width: int = 3
@@ -104,14 +104,65 @@ def _pixelate(image: Image.Image, box: tuple[float, float, float, float]) -> Non
     image.paste(small.resize(region.size, Image.Resampling.NEAREST), (x0, y0))
 
 
-def render_annotations(base: Image.Image, annotations: list[Annotation]) -> Image.Image:
-    """Render annotations in order onto a copy of the screenshot."""
+def _pixelate_brush(image: Image.Image, ann: Annotation) -> None:
+    """Pixelate a round brush stroke (the WeChat-style mosaic tool)."""
+    points = [(int(round(x)), int(round(y))) for x, y in ann.points]
+    if not points:
+        return
+    radius = max(6, int(ann.width))
+    mask = Image.new("L", image.size, 0)
+    mdraw = ImageDraw.Draw(mask)
+    if len(points) == 1:
+        x, y = points[0]
+        mdraw.ellipse(
+            (x - radius // 2, y - radius // 2, x + radius // 2, y + radius // 2),
+            fill=255,
+        )
+    else:
+        mdraw.line(points, fill=255, width=radius, joint="curve")
+        cap = max(1, radius // 2)
+        for x, y in (points[0], points[-1]):
+            mdraw.ellipse((x - cap, y - cap, x + cap, y + cap), fill=255)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return
+    region = image.crop(bbox)
+    pixelated = region.copy()
+    _pixelate(pixelated, (0, 0, region.width, region.height))
+    image.paste(
+        Image.composite(pixelated, region, mask.crop(bbox)),
+        (bbox[0], bbox[1]),
+    )
+
+
+def render_annotations(
+    base: Image.Image,
+    annotations: list[Annotation],
+    origin: tuple[int, int] = (0, 0),
+) -> Image.Image:
+    """Render annotations in order onto a copy of the screenshot.
+
+    ``origin`` is subtracted from every point, so a crop of the full screenshot
+    can share the same annotation list as the full-screen preview.
+    """
     image = base.convert("RGB").copy()
+    ox, oy = int(origin[0]), int(origin[1])
+    if ox or oy:
+        annotations = [
+            replace(
+                ann,
+                points=[(x - ox, y - oy) for x, y in ann.points],
+            )
+            for ann in annotations
+        ]
     draw = ImageDraw.Draw(image)
     for ann in annotations:
         kind = ann.kind
         if kind == "mosaic":
             _pixelate(image, ann.normalized())
+            continue
+        if kind == "mosaic_brush":
+            _pixelate_brush(image, ann)
             continue
         if kind == "rect":
             draw.rectangle(

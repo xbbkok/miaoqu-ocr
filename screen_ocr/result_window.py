@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import tkinter as tk
 
 from . import ui
+
+log = logging.getLogger("miaoqu_ocr.result")
 
 
 class ResultWindow:
@@ -200,6 +203,7 @@ class ResultWindow:
         self.info.configure(text="")
 
     def set_result(self, text: str, elapsed_ms: float, lines: int, copied: bool) -> None:
+        log.info("set_result lines=%s chars=%s copied=%s", lines, len(text), copied)
         if self.closed:
             return
         self._apply_text_style(text)
@@ -289,6 +293,7 @@ class ResultWindow:
         self.on_recapture()
 
     def _edit(self) -> None:
+        log.info("edit requested")
         if self.on_edit is None or self.image is None:
             return
         text = self.text.get("1.0", "end-1c")
@@ -298,6 +303,7 @@ class ResultWindow:
     def close(self) -> None:
         if self.closed:
             return
+        log.info("result window closed")
         self.closed = True
         try:
             self.win.destroy()

@@ -105,10 +105,14 @@ def build(onefile: bool) -> None:
         "--add-data",
         f"{STAGE_MODELS}{os.pathsep}models",
     ]
-    # These modules are imported lazily inside the editor; make sure PyInstaller
-    # includes them in the frozen application.
+    # These modules are imported lazily inside the overlay; make sure
+    # PyInstaller includes them in the frozen application.
     for module in (
-        "screen_ocr.editor",
+        "screen_ocr.overlay",
+        "screen_ocr.selection",
+        "screen_ocr.toolbar",
+        "screen_ocr.icons",
+        "screen_ocr.panels",
         "screen_ocr.annotations",
         "screen_ocr.longshot",
         "screen_ocr.redact",

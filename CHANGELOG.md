@@ -1,5 +1,33 @@
 # 更新日志 / Changelog
 
+## v1.2.0 — 2026-11-30
+
+### 中文
+
+- 默认截图流程改为微信式：框选后工具条贴着选区，不再跳出独立编辑窗口。
+- 选区支持拖动移动、8 向手柄缩放，并可调整大小后再标注。
+- 深色图标工具条：矩形、横线、箭头、画笔、马赛克笔刷、文字、撤销/重做、保存、置顶、滚动截图、一键打码、提取文字、绿色 ✓、关闭。
+- `Enter`/`Ctrl+C` 复制并退出，`Esc` 逐级退出，`Ctrl+S` 保存，`Ctrl+Z/Y` 撤销重做，右键取消当前绘制。
+- 滚动截图时选区内部实时显示目标页面滚动画面；按选区中心确定滚动目标，避免滚到下一层窗口。
+- 长截图性能与提示优化：拼接期间显示进度，长图预览支持滚轮查看。
+- 置顶窗口右上角新增 `×` 关闭按钮；右键和 `Esc` 仍可关闭。
+- 修正撤销/重做图标同向的问题。
+- OCR 结果窗的“标注编辑”复用同一套微信式遮罩；微信式模式下 OCR 模型按需加载。
+- 设置中仍可切回“截图后直接 OCR”和“仅截图复制”。
+
+### English
+
+- The default flow is now WeChat-style: the toolbar sticks to the selection instead of opening a separate editor window.
+- The selection can be moved and resized with eight handles, then annotated.
+- Dark icon toolbar: rectangle, horizontal line, arrow, pen, mosaic brush, text, undo/redo, save, pin, scrolling capture, one-click redaction, extract text, green ✓ and close.
+- `Enter`/`Ctrl+C` copy and exit, `Esc` exits step by step, `Ctrl+S` saves, `Ctrl+Z/Y` undo/redo, right-click cancels the current drawing.
+- During scrolling capture the selection updates live; the scroll target is chosen from the selection centre, not the cursor, so it no longer scrolls the window below.
+- Long-capture progress and preview improvements; the long image preview scrolls with the wheel.
+- Pinned windows now have a top-right `×` close button; right-click and `Esc` still work.
+- Fixed the undo/redo icons pointing in the same direction.
+- The OCR result window's “Edit annotations” reopens the same overlay; OCR loads on demand in WeChat mode.
+- Settings still allow “OCR immediately” and “Screenshot only”.
+
 ## v1.1.0 — 2026-11-30
 
 ### 中文

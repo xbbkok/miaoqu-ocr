@@ -1,8 +1,8 @@
-# MiaoQu OCR · 秒取 OCR
+﻿# MiaoQu OCR · 秒取 OCR
 
 [中文](README.md) | **English**
 
-A Tianruo-OCR-style screenshot OCR tool for Windows: double-click the tray icon or press a hotkey, drag a screen region, and read the text locally while keeping the original row/column layout. v1.1 adds a WeChat-style annotation editor, scrolling capture, one-click redaction and optional translation.
+A screenshot OCR and annotation tool for Windows: double-click the tray icon or press a hotkey, drag a screen region, and read the text locally while keeping the original row/column layout. v1.2 defaults to WeChat-style capture: the toolbar sticks to the selection for annotations, scrolling capture, redaction and text extraction.
 
 ![OCR result](docs/screenshot.png)
 
@@ -13,14 +13,16 @@ A Tianruo-OCR-style screenshot OCR tool for Windows: double-click the tray icon 
 - **Screenshot to text**: lives in the system tray; double-click the icon or press `F4` (configurable).
 - **Fully local**: bundled Indra OCR models, ONNX Runtime CPU inference. No GPU, no network, no telemetry.
 - **Layout preserved**: one output line per visual row; table/file-list columns are rebuilt from their original x positions and shown in a monospace font.
-- **Three after-capture modes** (Settings):
-  - **OCR result**: show an editable result window; it can open the annotation editor.
-  - **Annotation editor**: go straight to the editor; OCR runs automatically in the right panel.
+- **Three after-capture modes** (Settings, WeChat-style by default):
+  - **WeChat-style**: stay in the overlay; the toolbar sticks to the selection, which can be moved and resized in 8 directions.
+  - **OCR result**: show an editable result window; it can open the same WeChat-style editor.
   - **Screenshot only**: skip OCR and copy the image directly.
-- **Annotation tools**: rectangle, horizontal line, arrow, pen, text, mosaic; color, width, undo/redo; save PNG/JPG, copy image, pin to desktop.
-- **Scrolling capture**: select a region, click “长截图”, scroll the wheel, and frames are captured and stitched into a long image.
+- **Annotation tools**: rectangle, horizontal line, arrow, pen, mosaic brush, text; color, width, undo/redo; save PNG/JPG, copy image, pin to desktop.
+- **WeChat-style shortcuts**: `Enter` / `Ctrl+C` copy and exit, `Esc` exit, `Ctrl+S` save, `Ctrl+Z/Y` undo/redo.
+- **Scrolling capture**: click “滚动截图”; the selection updates live while the page scrolls. Scroll the wheel, then click “完成” or press `F8`; preview the long image with the wheel.
 - **One-click redaction**: detects phone numbers, ID cards, bank cards, emails and faces; names and custom content can be masked manually.
-- **OCR panel**: recognize/copy text in the editor, with optional translation to Chinese/English/Japanese/Korean.
+- **Text extraction and translation**: “提取文字” opens a floating panel with copy and optional translation to Chinese/English/Japanese/Korean.
+- **Pinned window**: the top-right `×` closes it; right-click or `Esc` also works.
 - **Two copy buttons** in the result window: **Copy screenshot** and **Copy text**.
 - **Bilingual documentation**, Chinese first.
 - **Portable**: single-file exe, portable zip, and installer.
@@ -31,10 +33,10 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
 
 | File | Description |
 |---|---|
-| `MiaoQuOCR-1.1.0-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
-| `MiaoQuOCR-1.1.0-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
-| `MiaoQuOCR-1.1.0-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
-| `MiaoQuOCR-1.1.0-source.zip` | Source archive (model weights not included) |
+| `MiaoQuOCR-1.2.0-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
+| `MiaoQuOCR-1.2.0-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
+| `MiaoQuOCR-1.2.0-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
+| `MiaoQuOCR-1.2.0-source.zip` | Source archive (model weights not included) |
 | `SHA256SUMS.txt` | Release file checksums |
 
 **Requirements**: Windows 10/11 64-bit. The installer installs for the current user and does not need admin rights.
@@ -44,17 +46,17 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
 1. The app stays in the system tray. Double-click the tray icon or press the global hotkey (`F4` by default).
 2. Drag to select a region; `Esc` or right-click to cancel.
 3. On release:
-   - **OCR**: a result window appears; text may be copied automatically; click “标注编辑” to edit.
-   - **Annotation editor**: the editor opens and OCR runs in the right panel.
+   - **WeChat-style (default)**: stay in the overlay; the toolbar appears next to the selection. `Enter` copies and exits; `Esc` exits.
+   - **OCR**: a result window appears; text may be copied automatically; click “标注编辑” to open the same WeChat-style editor.
    - **Screenshot only**: the image is copied to the clipboard immediately.
-4. Result window: **Copy screenshot**, **Copy text**, **Edit annotations**, capture again, close.
-5. Editor toolbar:
-   - **Rectangle / Horizontal line / Arrow / Pen / Text / Mosaic**: select, then drag on the image. The line tool is horizontal; text opens an inline input.
-   - **Undo / Redo**, color swatches, line width `2/4/6`.
-   - **Save** (PNG/JPG), **Copy** (image), **Pin** (always-on-top preview; right-click to close).
-   - **Scrolling capture**: the editor hides, scroll the target window; press `F8` or the “完成” button, `F9` or “取消” to stop.
+4. WeChat-style toolbar:
+   - **Rectangle / Horizontal line / Arrow / Pen / Mosaic / Text**: select, then drag inside the selection. Click the active tool again to deselect it and move the selection.
+   - **Undo / Redo**, color swatches, width `2/4/6`.
+   - **Save** (PNG/JPG), **Pin** (the top-right `×` closes it), **Copy and exit** (green ✓).
+   - **Scrolling capture**: the selection refreshes live; scroll the wheel inside it, then click “完成” or press `F8`; `F9` cancels.
    - **One-click redaction**: auto-detect phone/ID/bank/email/face and add mosaics.
-   - **Recognize text**: open the OCR panel, copy text or translate it.
+   - **Extract text**: open the floating text panel, copy or translate.
+5. Result window: **Copy screenshot**, **Copy text**, **Edit annotations**, capture again, close.
 6. Tray menu: Start capture / Settings / About / Exit.
 
 ### Settings
@@ -63,8 +65,8 @@ Tray icon → Settings:
 
 - **Hotkey**: click and press a new combination; F1–F12 can be used alone.
 - **After capture**:
-  - `OCR result`: show the result window; optionally auto-copy the text.
-  - `Annotation editor`: open the editor for shapes, arrows, redaction, etc.
+  - `WeChat-style`: default; the toolbar appears right after selection; `Enter` copies, `Esc` exits.
+  - `OCR result`: run OCR immediately; optionally auto-copy the text.
   - `Screenshot only`: copy the image directly.
 - **Translation service (optional)**: a LibreTranslate-compatible URL and API key; leave blank to stay fully offline. Translated text is sent to the service you configure.
 - Config: `%APPDATA%\MiaoQuOCR\config.json`
@@ -166,3 +168,4 @@ docs/                    documentation screenshots (synthetic data)
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).
+

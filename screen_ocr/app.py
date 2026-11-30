@@ -11,12 +11,14 @@ import tkinter as tk
 import traceback
 from tkinter import messagebox
 
+from PIL import Image, ImageGrab
+
 from . import single_instance, ui
-from .capture import RegionSelector
+from .capture import virtual_screen
 from .config import Config, config_path, load_config, save_config
 from .engine import OCREngine
-from .editor import EditorWindow
 from .hotkey import GlobalHotkey, HotkeyError
+from .overlay import CaptureOverlay
 from .result_window import ResultWindow
 from .settings import SettingsWindow
 from .tray import TrayIcon
@@ -34,10 +36,11 @@ class App:
         self.server = single_instance.CaptureServer(lambda: self.q.put(("capture",)))
         self.tray = None
         self._pending_notifications: list[tuple[str, str]] = []
-        self._selector: RegionSelector | None = None
+        self._selector: CaptureOverlay | None = None
         self._result: ResultWindow | None = None
-        self._editor: EditorWindow | None = None
         self._settings: SettingsWindow | None = None
+        self._last_shot: Image.Image | None = None
+        self._last_bbox: tuple | None = None
         self._token = 0
         self._quitting = False
         self._engine_started = False
@@ -50,6 +53,10 @@ class App:
             log.exception("single-instance server unavailable")
         self._start_tray()
         if self.cfg.after_capture != "copy":
+            threading.Thread(
+                target=_warm_cv2, daemon=True, name="warm-cv2"
+            ).start()
+        if self.cfg.after_capture == "ocr":
             self._start_engine()
         try:
             self.hotkey.start(self.cfg.hotkey)
@@ -108,27 +115,45 @@ class App:
         if self._quitting or self._selector is not None:
             return
         self._close_result()
-        self._close_editor()
+        self._close_selector()
+        if self.cfg.after_capture == "ocr":
+            self._start_engine()
         try:
-            self._selector = RegionSelector(self.root, self._captured)
+            self._selector = CaptureOverlay(
+                self.root,
+                self.engine,
+                self.cfg,
+                mode=self.cfg.after_capture,
+                on_done=self._overlay_done,
+            )
         except Exception as exc:  # noqa: BLE001
             self._selector = None
             log.exception("capture failed")
             self._notify("截图失败", self._short(str(exc)))
 
-    def _captured(self, image, bbox) -> None:
+    def _overlay_done(self, action, image, bbox, shot) -> None:
+        log.info("overlay done action=%s bbox=%s", action, bbox)
         self._selector = None
-        if image is None or self._quitting:
+        if shot is not None:
+            self._last_shot = shot
+            self._last_bbox = bbox
+        if self._quitting:
+            return
+        if action == "copied":
+            if image is not None:
+                width, height = image.size
+                self._notify(
+                    "秒取 OCR",
+                    f"截图已复制到剪贴板（{width} × {height} 像素）。",
+                )
+            return
+        if action == "copy_failed":
+            log.error("clipboard image write failed")
+            self._notify("截图复制失败", "剪贴板可能被其他程序占用，请重试。")
+            return
+        if action != "ocr" or image is None or bbox is None:
             return
         self._token += 1
-        mode = self.cfg.after_capture
-        if mode == "copy":
-            self._copy_screenshot(image)
-            return
-        if mode == "editor":
-            self._start_engine()
-            self._open_editor(image, bbox)
-            return
         token = self._token
         self._start_engine()
         try:
@@ -153,51 +178,48 @@ class App:
             target=self._ocr_job, args=(token, image), daemon=True, name="ocr"
         ).start()
 
-    # -------------------------------------------------------------- editor
-    def _open_editor(self, image, bbox, text: str = "") -> None:
-        self._close_editor()
-        self._start_engine()
-        try:
-            self._editor = EditorWindow(
-                self.root,
-                image,
-                bbox,
-                self.cfg.hotkey,
-                self.engine,
-                self.cfg,
-                ocr_text=text,
-                auto_ocr=not text.strip(),
-                on_close=self._editor_closed,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._editor = None
-            log.exception("editor failed")
-            self._notify("无法打开编辑器", self._short(str(exc)))
-
-    def _editor_closed(self, window) -> None:
-        if self._editor is window:
-            self._editor = None
-
-    def _close_editor(self) -> None:
-        window = self._editor
-        self._editor = None
-        if window is not None:
-            window.close()
+    def _close_selector(self) -> None:
+        overlay = self._selector
+        self._selector = None
+        if overlay is not None:
+            overlay.close()
 
     def _edit_result(self, image, text, bbox) -> None:
+        log.info("reopen overlay for editing bbox=%s", bbox)
         self._close_result()
-        self._open_editor(image, bbox, text)
-
-    def _copy_screenshot(self, image) -> None:
-        width, height = image.size
-        if ui.set_clipboard_image(image):
-            self._notify(
-                "秒取 OCR",
-                f"截图已复制到剪贴板（{width} × {height} 像素）。",
+        if self._quitting or self._selector is not None:
+            return
+        shot = self._last_shot
+        if shot is None:
+            shot = self._fallback_shot(image, bbox)
+        self._start_engine()
+        try:
+            self._selector = CaptureOverlay(
+                self.root,
+                self.engine,
+                self.cfg,
+                mode="wechat",
+                on_done=self._overlay_done,
+                shot=shot,
+                bbox=bbox,
+                initial_text=text,
             )
-        else:
-            log.error("clipboard image write failed")
-            self._notify("截图复制失败", "剪贴板可能被其他程序占用，请重试。")
+        except Exception as exc:  # noqa: BLE001
+            self._selector = None
+            log.exception("editor overlay failed")
+            self._notify("无法打开编辑器", self._short(str(exc)))
+
+    def _fallback_shot(self, image, bbox) -> Image.Image:
+        try:
+            shot = ImageGrab.grab(all_screens=True).convert("RGB")
+        except Exception:
+            shot = Image.new("RGB", (1920, 1080), (24, 24, 24))
+        try:
+            vx, vy, _vw, _vh = virtual_screen()
+            shot.paste(image, (int(bbox[0]) - vx, int(bbox[1]) - vy))
+        except Exception:
+            log.exception("could not paste the saved crop into a screen shot")
+        return shot
 
     def _ocr_job(self, token: int, image) -> None:
         try:
@@ -267,7 +289,7 @@ class App:
             return False
         self.cfg = new_cfg
         save_config(new_cfg)
-        if new_cfg.after_capture != "copy":
+        if new_cfg.after_capture == "ocr":
             self._start_engine()
         try:
             if self.tray is not None:
@@ -282,8 +304,9 @@ class App:
         messagebox.showinfo(
             "关于秒取 OCR",
             f"{ui.APP_NAME} {ui.VERSION}\n\n"
-            f"双击托盘图标或按 {self.cfg.hotkey}，框选屏幕区域即可提取文字。\n"
-            "设置中可选择 OCR 结果窗、标注编辑（矩形/箭头/文字/长截图/打码）或仅截图。\n"
+            f"双击托盘图标或按 {self.cfg.hotkey}，框选屏幕区域；"
+            "默认进入微信式工具条，Enter 复制、Esc 退出。\n"
+            "设置中可选择微信式截图、截图后直接 OCR 或仅截图复制。\n"
             "识别完全在本机离线完成（Indra OCR，支持 80+ 种语言，无需 GPU）。\n\n"
             f"模型目录：{location}\n"
             f"配置文件：{config_path()}",
@@ -327,10 +350,7 @@ class App:
             return
         self._quitting = True
         self._close_result()
-        self._close_editor()
-        if self._selector is not None:
-            self._selector.cancel()
-            self._selector = None
+        self._close_selector()
         try:
             self.hotkey.stop()
         except Exception:
@@ -354,6 +374,13 @@ class App:
     def _short(message: str, limit: int = 240) -> str:
         message = " ".join(str(message).split())
         return message if len(message) <= limit else message[: limit - 1] + "…"
+
+
+def _warm_cv2() -> None:
+    try:
+        import cv2  # noqa: F401
+    except Exception:
+        pass
 
 
 def _setup_logging() -> None:
