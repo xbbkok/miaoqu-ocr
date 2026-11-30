@@ -104,6 +104,18 @@ def build(onefile: bool) -> None:
         f"{ASSETS}{os.pathsep}assets",
         "--add-data",
         f"{STAGE_MODELS}{os.pathsep}models",
+    ]
+    # These modules are imported lazily inside the editor; make sure PyInstaller
+    # includes them in the frozen application.
+    for module in (
+        "screen_ocr.editor",
+        "screen_ocr.annotations",
+        "screen_ocr.longshot",
+        "screen_ocr.redact",
+        "screen_ocr.translate",
+    ):
+        args += ["--hidden-import", module]
+    args += [
         "--exclude-module",
         "pypdfium2",
         "--exclude-module",

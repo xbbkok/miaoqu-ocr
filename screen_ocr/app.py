@@ -15,6 +15,7 @@ from . import single_instance, ui
 from .capture import RegionSelector
 from .config import Config, config_path, load_config, save_config
 from .engine import OCREngine
+from .editor import EditorWindow
 from .hotkey import GlobalHotkey, HotkeyError
 from .result_window import ResultWindow
 from .settings import SettingsWindow
@@ -35,6 +36,7 @@ class App:
         self._pending_notifications: list[tuple[str, str]] = []
         self._selector: RegionSelector | None = None
         self._result: ResultWindow | None = None
+        self._editor: EditorWindow | None = None
         self._settings: SettingsWindow | None = None
         self._token = 0
         self._quitting = False
@@ -47,7 +49,7 @@ class App:
         except Exception:  # noqa: BLE001
             log.exception("single-instance server unavailable")
         self._start_tray()
-        if self.cfg.ocr_enabled:
+        if self.cfg.after_capture != "copy":
             self._start_engine()
         try:
             self.hotkey.start(self.cfg.hotkey)
@@ -91,10 +93,10 @@ class App:
             elif kind == "ocr_done":
                 self._ocr_done(*event[1:])
             elif kind == "engine_ready":
-                if self.cfg.ocr_enabled:
+                if self.cfg.after_capture != "copy":
                     self._notify(
                         "秒取 OCR",
-                        f"OCR 引擎已就绪。按 {self.cfg.hotkey} 或双击托盘图标截图识别。",
+                        f"OCR 引擎已就绪。按 {self.cfg.hotkey} 或双击托盘图标截图。",
                     )
             elif kind == "engine_error":
                 self._notify("OCR 模型加载失败", self._short(event[1]))
@@ -106,6 +108,7 @@ class App:
         if self._quitting or self._selector is not None:
             return
         self._close_result()
+        self._close_editor()
         try:
             self._selector = RegionSelector(self.root, self._captured)
         except Exception as exc:  # noqa: BLE001
@@ -118,8 +121,13 @@ class App:
         if image is None or self._quitting:
             return
         self._token += 1
-        if not self.cfg.ocr_enabled:
+        mode = self.cfg.after_capture
+        if mode == "copy":
             self._copy_screenshot(image)
+            return
+        if mode == "editor":
+            self._start_engine()
+            self._open_editor(image, bbox)
             return
         token = self._token
         self._start_engine()
@@ -131,6 +139,7 @@ class App:
                 on_recapture=self._begin_capture,
                 on_close=self._result_closed,
                 image=image,
+                on_edit=self._edit_result,
             )
             if self.engine.ready:
                 self._result.set_loading("正在识别…")
@@ -143,6 +152,41 @@ class App:
         threading.Thread(
             target=self._ocr_job, args=(token, image), daemon=True, name="ocr"
         ).start()
+
+    # -------------------------------------------------------------- editor
+    def _open_editor(self, image, bbox, text: str = "") -> None:
+        self._close_editor()
+        self._start_engine()
+        try:
+            self._editor = EditorWindow(
+                self.root,
+                image,
+                bbox,
+                self.cfg.hotkey,
+                self.engine,
+                self.cfg,
+                ocr_text=text,
+                auto_ocr=not text.strip(),
+                on_close=self._editor_closed,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._editor = None
+            log.exception("editor failed")
+            self._notify("无法打开编辑器", self._short(str(exc)))
+
+    def _editor_closed(self, window) -> None:
+        if self._editor is window:
+            self._editor = None
+
+    def _close_editor(self) -> None:
+        window = self._editor
+        self._editor = None
+        if window is not None:
+            window.close()
+
+    def _edit_result(self, image, text, bbox) -> None:
+        self._close_result()
+        self._open_editor(image, bbox, text)
 
     def _copy_screenshot(self, image) -> None:
         width, height = image.size
@@ -223,7 +267,7 @@ class App:
             return False
         self.cfg = new_cfg
         save_config(new_cfg)
-        if new_cfg.ocr_enabled:
+        if new_cfg.after_capture != "copy":
             self._start_engine()
         try:
             if self.tray is not None:
@@ -239,7 +283,7 @@ class App:
             "关于秒取 OCR",
             f"{ui.APP_NAME} {ui.VERSION}\n\n"
             f"双击托盘图标或按 {self.cfg.hotkey}，框选屏幕区域即可提取文字。\n"
-            "也可以在托盘“设置”中改为“仅截图”，框选后直接复制图片。\n"
+            "设置中可选择 OCR 结果窗、标注编辑（矩形/箭头/文字/长截图/打码）或仅截图。\n"
             "识别完全在本机离线完成（Indra OCR，支持 80+ 种语言，无需 GPU）。\n\n"
             f"模型目录：{location}\n"
             f"配置文件：{config_path()}",
@@ -283,6 +327,7 @@ class App:
             return
         self._quitting = True
         self._close_result()
+        self._close_editor()
         if self._selector is not None:
             self._selector.cancel()
             self._selector = None

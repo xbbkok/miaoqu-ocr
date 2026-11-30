@@ -29,10 +29,12 @@ class SettingsWindow:
         self.win.bind("<KeyPress>", self._on_key)
 
         self.auto_var = tk.BooleanVar(value=cfg.auto_copy)
-        self.mode_var = tk.StringVar(value="ocr" if cfg.ocr_enabled else "screenshot")
+        self.mode_var = tk.StringVar(value=cfg.after_capture)
+        self.translate_url = tk.StringVar(value=cfg.translate_url)
+        self.translate_key = tk.StringVar(value=cfg.translate_key)
         self._build()
 
-        width, height = ui.S(460), ui.S(390)
+        width, height = ui.S(540), ui.S(580)
         self.win.geometry(f"{width}x{height}")
         self.win.deiconify()
         ui.center_window(self.win, width, height)
@@ -103,18 +105,27 @@ class SettingsWindow:
         )
         self.ocr_radio = tk.Radiobutton(
             outer,
-            text="识别文字（OCR）",
+            text="识别文字（OCR 结果窗）",
             variable=self.mode_var,
             value="ocr",
             command=self._mode_changed,
             **radio_style,
         )
         self.ocr_radio.pack(anchor="w", pady=(ui.S(6), 0))
+        self.editor_radio = tk.Radiobutton(
+            outer,
+            text="标注编辑（矩形/箭头/文字/长截图/保存）",
+            variable=self.mode_var,
+            value="editor",
+            command=self._mode_changed,
+            **radio_style,
+        )
+        self.editor_radio.pack(anchor="w", pady=(ui.S(4), 0))
         self.shot_radio = tk.Radiobutton(
             outer,
             text="仅截图，自动复制图片到剪贴板",
             variable=self.mode_var,
-            value="screenshot",
+            value="copy",
             command=self._mode_changed,
             **radio_style,
         )
@@ -122,7 +133,7 @@ class SettingsWindow:
 
         self.mode_hint = tk.Label(
             outer,
-            text="仅截图模式不识别文字，框选后直接把截图复制到剪贴板。",
+            text="OCR：识别后显示文本；标注编辑：进入微信式工具栏；仅截图：直接复制图片。",
             bg=ui.BG,
             fg=ui.MUTED,
             font=ui.font(11),
@@ -132,7 +143,7 @@ class SettingsWindow:
 
         self.auto_check = tk.Checkbutton(
             outer,
-            text="OCR 完成后自动复制文本到剪贴板",
+            text="OCR 结果窗自动复制文本到剪贴板",
             variable=self.auto_var,
             bg=ui.BG,
             fg=ui.TEXT,
@@ -148,6 +159,60 @@ class SettingsWindow:
         )
         self.auto_check.pack(fill="x", pady=(ui.S(14), 0))
         self._mode_changed()
+
+        tk.Label(
+            outer,
+            text="翻译服务（可选）",
+            bg=ui.BG,
+            fg=ui.TEXT,
+            font=ui.font(13, "bold"),
+        ).pack(anchor="w", pady=(ui.S(16), 0))
+        url_row = tk.Frame(outer, bg=ui.BG)
+        url_row.pack(fill="x", pady=(ui.S(6), 0))
+        tk.Label(
+            url_row, text="服务地址", bg=ui.BG, fg=ui.TEXT, font=ui.font(12)
+        ).pack(side="left")
+        tk.Entry(
+            url_row,
+            textvariable=self.translate_url,
+            font=ui.font(12),
+            bg="#f7f8fa",
+            fg=ui.TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=ui.BORDER,
+            insertbackground=ui.TEXT,
+        ).pack(side="right", fill="x", expand=True, padx=(ui.S(10), 0), ipady=ui.S(4))
+        key_row = tk.Frame(outer, bg=ui.BG)
+        key_row.pack(fill="x", pady=(ui.S(6), 0))
+        tk.Label(
+            key_row, text="API Key", bg=ui.BG, fg=ui.TEXT, font=ui.font(12)
+        ).pack(side="left")
+        tk.Entry(
+            key_row,
+            textvariable=self.translate_key,
+            show="*",
+            font=ui.font(12),
+            bg="#f7f8fa",
+            fg=ui.TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=ui.BORDER,
+            insertbackground=ui.TEXT,
+        ).pack(side="right", fill="x", expand=True, padx=(ui.S(10), 0), ipady=ui.S(4))
+        tk.Label(
+            outer,
+            text="LibreTranslate 兼容地址，例如 https://libretranslate.com/translate；留空则关闭翻译。"
+            "翻译会把识别文字发送到该服务，API Key 仅保存在本机配置中。",
+            bg=ui.BG,
+            fg=ui.MUTED,
+            font=ui.font(10),
+            anchor="w",
+            justify="left",
+            wraplength=ui.S(480),
+        ).pack(fill="x", pady=(ui.S(5), 0))
 
         footer = tk.Frame(outer, bg=ui.BG)
         footer.pack(side="bottom", fill="x")
@@ -204,13 +269,29 @@ class SettingsWindow:
             fg=ui.TEXT if ocr else ui.MUTED,
             cursor="hand2" if ocr else "arrow",
         )
+        if self.mode_var.get() == "editor":
+            self.mode_hint.configure(
+                text="标注编辑：框选后进入编辑器，可标注、长截图、打码、保存/复制。"
+            )
+        elif self.mode_var.get() == "copy":
+            self.mode_hint.configure(
+                text="仅截图：不识别文字，框选后直接把图片复制到剪贴板。"
+            )
+        else:
+            self.mode_hint.configure(
+                text="OCR：框选后显示识别结果，可在结果窗点击“标注编辑”进入编辑器。"
+            )
 
     # --------------------------------------------------------------- save
     def _save(self) -> None:
+        mode = self.mode_var.get()
         new_cfg = Config(
             hotkey=self._hotkey,
             auto_copy=self.auto_var.get(),
-            ocr_enabled=self.mode_var.get() == "ocr",
+            ocr_enabled=mode != "copy",
+            after_capture=mode,
+            translate_url=self.translate_url.get().strip(),
+            translate_key=self.translate_key.get().strip(),
         )
         if not self.on_save(new_cfg):
             return

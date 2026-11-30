@@ -65,6 +65,13 @@ class OCREngine:
                 pass
             self._converter = converter
 
+    def analyze(self, image: Image.Image):
+        """Run the OCR model and return the raw Page (line boxes for redaction)."""
+        self.ensure_loaded()
+        gray = np.ascontiguousarray(np.asarray(image.convert("L"), dtype=np.uint8))
+        with self._run_lock:
+            return self._converter.ocr(gray)
+
     def recognize(self, image: Image.Image) -> tuple[str, float, int]:
         """(text with the image's row layout, milliseconds, row count)."""
         self.ensure_loaded()

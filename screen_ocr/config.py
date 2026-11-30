@@ -15,6 +15,9 @@ class Config:
     hotkey: str = "F4"
     auto_copy: bool = True
     ocr_enabled: bool = True
+    after_capture: str = "ocr"  # ocr | editor | copy
+    translate_url: str = ""
+    translate_key: str = ""
 
 
 def config_path() -> Path:
@@ -31,8 +34,16 @@ def load_config() -> Config:
             cfg.hotkey = data["hotkey"].strip()
         if isinstance(data.get("auto_copy"), bool):
             cfg.auto_copy = data["auto_copy"]
-        if isinstance(data.get("ocr_enabled"), bool):
-            cfg.ocr_enabled = data["ocr_enabled"]
+        if isinstance(data.get("translate_url"), str):
+            cfg.translate_url = data["translate_url"].strip()
+        if isinstance(data.get("translate_key"), str):
+            cfg.translate_key = data["translate_key"]
+        mode = data.get("after_capture")
+        if mode in ("ocr", "editor", "copy"):
+            cfg.after_capture = mode
+        elif isinstance(data.get("ocr_enabled"), bool):
+            cfg.after_capture = "ocr" if data["ocr_enabled"] else "copy"
+        cfg.ocr_enabled = cfg.after_capture != "copy"
         return cfg
     except Exception:
         return Config()

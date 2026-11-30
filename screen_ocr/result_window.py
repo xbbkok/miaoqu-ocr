@@ -17,12 +17,14 @@ class ResultWindow:
         on_recapture,
         on_close=None,
         image=None,
+        on_edit=None,
     ):
         self.root = root
         self.bbox = bbox
         self.hotkey = hotkey
         self.image = image
         self.on_recapture = on_recapture
+        self.on_edit = on_edit
         self._on_close = on_close
         self.closed = False
         self._info = ""
@@ -152,6 +154,8 @@ class ResultWindow:
             bar, "复制截图", self._copy_image, "secondary"
         )
         self.copy_image_btn.pack(side="right", padx=(0, ui.S(8)))
+        self.edit_btn = ui.button(bar, "标注编辑", self._edit, "secondary")
+        self.edit_btn.pack(side="right", padx=(0, ui.S(8)))
         ui.button(bar, "重新截图", self._recapture, "secondary").pack(
             side="right", padx=(0, ui.S(8))
         )
@@ -283,6 +287,13 @@ class ResultWindow:
     def _recapture(self) -> None:
         self.close()
         self.on_recapture()
+
+    def _edit(self) -> None:
+        if self.on_edit is None or self.image is None:
+            return
+        text = self.text.get("1.0", "end-1c")
+        self.close()
+        self.on_edit(self.image, text, self.bbox)
 
     def close(self) -> None:
         if self.closed:

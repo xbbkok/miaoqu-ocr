@@ -10,6 +10,7 @@ project.
 | Indra OCR model weights | OCR recognizers / LM / layout | Modified OpenRAIL-M | https://huggingface.co/datalab-to/indra-ocr |
 | ONNX Runtime | CPU inference | MIT | https://github.com/microsoft/onnxruntime |
 | OpenCV | image preprocessing | Apache-2.0 | https://github.com/opencv/opencv |
+| YuNet face detector (OpenCV Zoo) | optional face redaction | MIT | https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet |
 | NumPy | arrays / clipboard image packing | BSD-3-Clause | https://github.com/numpy/numpy |
 | Pillow | screenshots, image handling | HPND | https://github.com/python-pillow/Pillow |
 | huggingface_hub | optional model download | Apache-2.0 | https://github.com/huggingface/huggingface_hub |

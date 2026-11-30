@@ -1,5 +1,29 @@
 # 更新日志 / Changelog
 
+## v1.1.0 — 2026-11-30
+
+### 中文
+
+- 新增微信式截图编辑器：矩形、横线、箭头、画笔、文字、马赛克。
+- 支持颜色、线宽、撤销/重做、保存 PNG/JPG、复制图片、置顶到桌面。
+- 结果窗新增“标注编辑”入口；设置新增三种截图后模式：OCR 结果 / 标注编辑 / 仅截图。
+- 新增长截图：滚动目标窗口，自动捕获并拼接；编辑器提示条提供完成/取消。
+- 新增一键打码：自动识别手机号、身份证、银行卡、邮箱、人脸并打马赛克。
+- 编辑器内置 OCR 侧栏，可识别/复制文字；可选 LibreTranslate 兼容翻译服务。
+- 表格类 OCR 文本在编辑器中同样使用等宽字体，保持列对齐。
+- 文档截图更新，加入编辑器示例。
+
+### English
+
+- Added a WeChat-style screenshot editor: rectangle, horizontal line, arrow, pen, text, mosaic.
+- Color, line width, undo/redo, save PNG/JPG, copy image, pin to desktop.
+- The result window now has an “Edit annotations” button; Settings offers three after-capture modes: OCR result / editor / screenshot only.
+- Added scrolling capture: scroll the target window; frames are captured and stitched; the editor hint has Finish/Cancel.
+- Added one-click redaction for phone numbers, ID cards, bank cards, emails and faces.
+- The editor has an OCR panel with copy and optional LibreTranslate-compatible translation.
+- Table-like OCR text also uses a monospace font in the editor.
+- Updated documentation screenshots with an editor example.
+
 ## v1.0.0 — 2026-11-27
 
 ### 中文
