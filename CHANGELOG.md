@@ -1,5 +1,23 @@
 # 更新日志 / Changelog
 
+## v1.2.1 — 2026-12-01
+
+### 中文
+
+- 修复滚动截图时“完成/取消”提示条被全屏遮罩盖住、看不见也点不到的问题。
+- 滚动截图新增实时拼接预览面板：滚动时同步显示已拼接的长图、帧数和尺寸。
+- 提示条按钮改为“完成 (Enter)”和“取消 (Esc)”，并支持全局 `Enter`/`Esc` 与 `F8`/`F9`。
+- 提示条和预览面板会周期性置顶，避免被置顶的目标窗口遮挡。
+- 点击“完成”后正常进入长图预览，可复制、保存或置顶。
+
+### English
+
+- Fixed the scrolling-capture confirm bar being hidden behind the full-screen overlay (invisible and unclickable).
+- Added a live stitched preview panel: the growing long image, frame count and size update while scrolling.
+- The bar now offers “完成 (Enter)” and “取消 (Esc)”, with global `Enter`/`Esc` and `F8`/`F9` support.
+- The hint bar and preview panel are periodically raised above always-on-top target windows.
+- Clicking “完成” now reliably opens the long-image preview for copy, save or pin.
+
 ## v1.2.0 — 2026-11-30
 
 ### 中文

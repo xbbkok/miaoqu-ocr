@@ -40,6 +40,8 @@ BORDER = "#07c160"
 DIM_FACTOR = 0.38
 VK_F8 = 0x77
 VK_F9 = 0x78
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
 
 
 def _key_down(code: int) -> bool:
@@ -143,6 +145,17 @@ class CaptureOverlay:
         self._long_offset = (0, 0)
         self._long_view_h = 1
         self._long_scroll = 0
+
+        self._long_preview_win = None
+        self._long_preview_image = None
+        self._long_preview_status = None
+        self._long_preview_photo = None
+        self._long_preview_running = False
+        self._long_preview_seq = 0
+        self._long_preview_done_seq = 0
+        self._long_preview_started = 0.0
+        self._long_preview_thumb_size = (1, 1)
+        self._long_live_count = 0
 
         self._build()
         log.info("overlay opened mode=%s bbox=%s", self.mode, bbox)
@@ -1328,16 +1341,30 @@ class CaptureOverlay:
         if not self._capture_excluded:
             self._long_hidden = True
             self.win.withdraw()
+        self._long_preview_running = False
+        self._long_preview_seq = 0
+        self._long_preview_done_seq = 0
+        self._long_preview_started = 0.0
+        self._long_live_count = 0
+        self._destroy_long_preview()
         self._show_long_hint()
+        self._show_long_preview()
         self._activate_selection_target()
         self.win.attributes("-topmost", True)
         self.win.lift()
+        # The full-screen overlay is topmost; raise the floating windows after
+        # it so the confirm buttons and the live preview stay visible.
+        self._raise_long_windows()
         self._long_capture_tick()
+
+    @staticmethod
+    def _long_hint_text(count: int) -> str:
+        return f"滚轮滚动 · 已捕获 {count} 帧"
 
     def _show_long_hint(self) -> None:
         bbox = self._screen_bbox() or (0, 0, 0, 0)
         left, top, right, bottom = ui.work_area(bbox)
-        width, height = ui.S(360), ui.S(40)
+        width, height = ui.S(400), ui.S(42)
         x = bbox[0]
         y = bbox[3] + ui.S(12)
         if y + height > bottom:
@@ -1348,22 +1375,24 @@ class CaptureOverlay:
         hint = tk.Toplevel(self.root)
         hint.overrideredirect(True)
         hint.attributes("-topmost", True)
+        hint.title("滚动截图")
         hint.configure(bg="#111315")
         hint.geometry(f"{width}x{height}+{x}+{y}")
         frame = tk.Frame(hint, bg="#111315")
         frame.pack(fill="both", expand=True, padx=ui.S(8), pady=ui.S(4))
         self._long_label = tk.Label(
             frame,
-            text="滚动鼠标滚轮 · 已捕获 0 帧",
+            text=self._long_hint_text(0),
             bg="#111315",
             fg="#ffffff",
             font=ui.font(10),
             anchor="w",
         )
         self._long_label.pack(side="left", fill="x", expand=True)
+        # Pack the green confirm button first so it sits at the outer edge.
         for text, command, color in (
-            ("取消", self._cancel_longshot, "#33373d"),
-            ("完成", self._finish_longshot, "#07c160"),
+            ("完成 (Enter)", self._finish_longshot, "#07c160"),
+            ("取消 (Esc)", self._cancel_longshot, "#33373d"),
         ):
             tk.Button(
                 frame,
@@ -1388,20 +1417,147 @@ class CaptureOverlay:
         self._set_capture_excluded_window(hint)
         log.info("longshot hint shown at %s,%s", x, y)
 
+    def _show_long_preview(self) -> None:
+        """Top-most panel showing the live stitched long image."""
+        bbox = self._screen_bbox() or (0, 0, 0, 0)
+        left, top, right, bottom = ui.work_area(bbox)
+        width, height = ui.S(212), min(ui.S(460), max(ui.S(260), bottom - top - ui.S(48)))
+        gap = ui.S(10)
+        x = bbox[2] + gap
+        if x + width > right - ui.S(8):
+            x = bbox[0] - gap - width
+        if x < left + ui.S(8):
+            x = max(left + ui.S(8), right - width - ui.S(8))
+        y = min(
+            max(bbox[1], top + ui.S(8)),
+            max(top + ui.S(8), bottom - height - ui.S(8)),
+        )
+
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.title("实时拼接预览")
+        win.configure(bg="#3a3c40")
+        inner = tk.Frame(win, bg="#111315")
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(
+            inner,
+            text="实时拼接预览",
+            bg="#111315",
+            fg="#ffffff",
+            font=ui.font(10, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=ui.S(8), pady=(ui.S(6), ui.S(2)))
+        self._long_preview_image = tk.Label(
+            inner,
+            text="等待滚动…",
+            bg="#0b0c0e",
+            fg="#a8abb0",
+            font=ui.font(10),
+        )
+        self._long_preview_image.pack(
+            fill="both", expand=True, padx=ui.S(8), pady=ui.S(4)
+        )
+        self._long_preview_status = tk.Label(
+            inner,
+            text="0 帧",
+            bg="#111315",
+            fg="#a8abb0",
+            font=ui.font(9),
+            anchor="w",
+        )
+        self._long_preview_status.pack(
+            fill="x", padx=ui.S(8), pady=(ui.S(2), ui.S(6))
+        )
+        self._long_preview_win = win
+        self._long_preview_thumb_size = (
+            max(ui.S(40), width - ui.S(18)),
+            max(ui.S(60), height - ui.S(64)),
+        )
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        self._set_capture_excluded_window(win)
+        log.info("longshot live preview panel at %s,%s %sx%s", x, y, width, height)
+
+    def _raise_long_windows(self) -> None:
+        # Preview first, hint last: the confirm buttons must stay on top even
+        # when the target application itself is an always-on-top window.
+        for win in (self._long_preview_win, self._long_hint):
+            if win is None:
+                continue
+            try:
+                win.attributes("-topmost", True)
+                win.lift()
+            except tk.TclError:
+                pass
+
+    def _destroy_long_preview(self) -> None:
+        win = self._long_preview_win
+        self._long_preview_win = None
+        self._long_preview_image = None
+        self._long_preview_status = None
+        self._long_preview_photo = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _schedule_live_preview(self) -> None:
+        if not self._long_active or self._long_preview_win is None:
+            return
+        if self._long_preview_running or len(self._long_frames) < 2:
+            return
+        import time
+
+        now = time.monotonic()
+        if now - self._long_preview_started < 0.35:
+            return
+        self._long_preview_started = now
+        self._long_preview_running = True
+        self._long_preview_seq += 1
+        threading.Thread(
+            target=self._live_preview_job,
+            args=(
+                self._long_preview_seq,
+                list(self._long_frames),
+                self._long_preview_thumb_size,
+            ),
+            daemon=True,
+            name="overlay-live-preview",
+        ).start()
+
+    def _live_preview_job(self, seq, frames, size) -> None:
+        try:
+            from .longshot import stitch_frames
+
+            image = stitch_frames(frames)
+            thumb = image.copy()
+            thumb.thumbnail(size, Image.Resampling.LANCZOS)
+            self._worker.put(
+                ("long_live", seq, thumb, image.width, image.height, len(frames), None)
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._worker.put(("long_live", seq, None, 0, 0, 0, str(exc)))
+
     def _long_capture_tick(self) -> None:
         self._long_tick_job = None
         if not self._long_active or self.closed:
             return
-        f8 = _key_down(VK_F8)
-        f9 = _key_down(VK_F9)
-        if f8 and not self._long_key_state[VK_F8]:
+        # Enter/F8 finish, Esc/F9 cancel.  Poll them globally because the
+        # target window owns the keyboard during scrolling capture.
+        finish_key = _key_down(VK_F8) or _key_down(VK_RETURN)
+        cancel_key = _key_down(VK_F9) or _key_down(VK_ESCAPE)
+        if finish_key and not self._long_key_state[VK_F8]:
             self._finish_longshot()
             return
-        if f9 and not self._long_key_state[VK_F9]:
+        if cancel_key and not self._long_key_state[VK_F9]:
             self._cancel_longshot()
             return
-        self._long_key_state[VK_F8] = f8
-        self._long_key_state[VK_F9] = f9
+        self._long_key_state[VK_F8] = finish_key
+        self._long_key_state[VK_F9] = cancel_key
 
         # Sample the finish/cancel keys often (50 ms) but only grab a frame
         # every fifth tick, so a quick F8/F9 tap is not missed.
@@ -1425,10 +1581,13 @@ class CaptureOverlay:
                     if self._long_label is not None:
                         try:
                             self._long_label.configure(
-                                text=f"滚动鼠标滚轮 · 已捕获 {len(self._long_frames)} 帧"
+                                text=self._long_hint_text(len(self._long_frames))
                             )
                         except tk.TclError:
                             pass
+                    self._schedule_live_preview()
+            if self._long_tick_count % 20 == 0:
+                self._raise_long_windows()
         if len(self._long_frames) >= 120:
             self._finish_longshot()
             return
@@ -1481,7 +1640,9 @@ class CaptureOverlay:
         log.info("longshot finish frames=%s", len(frames))
         if len(frames) >= 2:
             self._show_progress("正在拼接长图，请稍候…")
+        self._long_preview_running = False
         self._destroy_long_hint()
+        self._destroy_long_preview()
         self._restore_after_long()
         if len(frames) < 2:
             self._hide_progress()
@@ -1527,7 +1688,9 @@ class CaptureOverlay:
             except tk.TclError:
                 pass
             self._long_tick_job = None
+        self._long_preview_running = False
         self._destroy_long_hint()
+        self._destroy_long_preview()
         self._restore_after_long()
         self.state = STATE_EDIT
         self._refresh()
@@ -1748,9 +1911,32 @@ class CaptureOverlay:
             target = user32.GetAncestor(hwnd, 2)
             if not target or int(target) == _root_hwnd(self.win):
                 return
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.ShowWindow(target, 9)  # SW_RESTORE
             user32.SetForegroundWindow(target)
+            if int(user32.GetForegroundWindow() or 0) != int(target):
+                # SetForegroundWindow can be refused while another app owns the
+                # foreground; this legacy switch bypasses that restriction.
+                try:
+                    user32.SwitchToThisWindow.argtypes = [
+                        wintypes.HWND,
+                        wintypes.BOOL,
+                    ]
+                    user32.SwitchToThisWindow(target, True)
+                except Exception:
+                    log.debug("SwitchToThisWindow unavailable", exc_info=True)
+            active = int(user32.GetForegroundWindow() or 0)
             self._long_target_hwnd = int(target)
-            log.info("longshot target activated bbox=%s", self._screen_bbox())
+            log.info(
+                "longshot target activated target=%s foreground=%s bbox=%s",
+                int(target),
+                active,
+                self._screen_bbox(),
+            )
         except Exception:
             log.debug("could not activate the selected window", exc_info=True)
 
@@ -1876,6 +2062,35 @@ class CaptureOverlay:
                         )
                         continue
                     self._enter_long_preview(image)
+                elif kind == "long_live":
+                    _, seq, thumb, width, height, count, error = event
+                    self._long_preview_running = False
+                    if (
+                        not self._long_active
+                        or self._long_preview_win is None
+                        or thumb is None
+                        or seq < self._long_preview_done_seq
+                    ):
+                        if error:
+                            log.debug("longshot live preview failed: %s", error)
+                        continue
+                    self._long_preview_done_seq = seq
+                    self._long_preview_photo = ImageTk.PhotoImage(thumb)
+                    self._long_preview_image.configure(
+                        image=self._long_preview_photo, text=""
+                    )
+                    self._long_preview_status.configure(
+                        text=f"{count} 帧 · 长图 {width} × {height} px"
+                    )
+                    self._long_live_count += 1
+                    if self._long_live_count == 1 or self._long_live_count % 10 == 0:
+                        log.info(
+                            "longshot live preview #%s %sx%s frames=%s",
+                            self._long_live_count,
+                            width,
+                            height,
+                            count,
+                        )
         except queue.Empty:
             pass
         self._poll_job = self.win.after(80, self._poll_worker)
@@ -1930,7 +2145,9 @@ class CaptureOverlay:
                     pass
                 setattr(self, attr, None)
         self._long_active = False
+        self._long_preview_running = False
         self._destroy_long_hint()
+        self._destroy_long_preview()
         panel = self._panel
         self._panel = None
         if panel is not None:
