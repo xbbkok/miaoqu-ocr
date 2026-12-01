@@ -19,7 +19,7 @@ A screenshot OCR and annotation tool for Windows: double-click the tray icon or 
   - **Screenshot only**: skip OCR and copy the image directly.
 - **Annotation tools**: rectangle, horizontal line, arrow, pen, mosaic brush, text; color, width, undo/redo; save PNG/JPG, copy image, pin to desktop.
 - **WeChat-style shortcuts**: `Enter` / `Ctrl+C` copy and exit, `Esc` exit, `Ctrl+S` save, `Ctrl+Z/Y` undo/redo.
-- **Scrolling capture**: click “滚动截图”; the selection updates live while the page scrolls, with a live stitched preview next to it. Scroll the wheel, then click “完成 (Enter)” or press `F8`; preview the long image with the wheel.
+- **Scrolling capture**: click “滚动截图”; the selection updates live while the page scrolls, with a live stitched preview next to it. The direction locks on the first notch and cannot scroll back. Then click “完成 (Enter)” or press `F8`; the long-image preview can be annotated and scrolled with the wheel.
 - **One-click redaction**: detects phone numbers, ID cards, bank cards, emails and faces; names and custom content can be masked manually.
 - **Text extraction and translation**: “提取文字” opens a floating panel with copy and optional translation to Chinese/English/Japanese/Korean.
 - **Pinned window**: the top-right `×` closes it; right-click or `Esc` also works.
@@ -33,10 +33,10 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
 
 | File | Description |
 |---|---|
-| `MiaoQuOCR-1.2.1-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
-| `MiaoQuOCR-1.2.1-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
-| `MiaoQuOCR-1.2.1-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
-| `MiaoQuOCR-1.2.1-source.zip` | Source archive (model weights not included) |
+| `MiaoQuOCR-1.2.2-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
+| `MiaoQuOCR-1.2.2-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
+| `MiaoQuOCR-1.2.2-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
+| `MiaoQuOCR-1.2.2-source.zip` | Source archive (model weights not included) |
 | `SHA256SUMS.txt` | Release file checksums |
 
 **Requirements**: Windows 10/11 64-bit. The installer installs for the current user and does not need admin rights.
@@ -53,7 +53,7 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
    - **Rectangle / Horizontal line / Arrow / Pen / Mosaic / Text**: select, then drag inside the selection. Click the active tool again to deselect it and move the selection.
    - **Undo / Redo**, color swatches, width `2/4/6`.
    - **Save** (PNG/JPG), **Pin** (the top-right `×` closes it), **Copy and exit** (green ✓).
-   - **Scrolling capture**: the selection refreshes live and a stitched preview follows next to it; scroll the wheel inside it, then click “完成 (Enter)” or press `F8`; `Esc`/`F9` cancels.
+   - **Scrolling capture**: the selection refreshes live and a stitched preview follows next to it; scroll the wheel inside it (the direction locks, no scrolling back), then click “完成 (Enter)” or press `F8`; `Esc`/`F9` cancels; the long preview can still be annotated.
    - **One-click redaction**: auto-detect phone/ID/bank/email/face and add mosaics.
    - **Extract text**: open the floating text panel, copy or translate.
 5. Result window: **Copy screenshot**, **Copy text**, **Edit annotations**, capture again, close.

@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## v1.2.2 — 2026-12-01
+
+### 中文
+
+- 滚动截图新增方向锁定：第一次滚动后锁定方向（向上或向下），反向滚轮会被拦截，页面无法往回滚。
+- 长图生成后可继续编辑：预览界面支持矩形、横线、箭头、画笔、马赛克、文字标注，以及撤销/重做；标注在保存、复制、置顶时渲染进长图。
+- 预览界面光标随工具切换；提示条滚动时显示“方向已锁定：向下 ↓ / 向上 ↑”。
+
+### English
+
+- Scrolling capture now locks the scroll direction on the first wheel notch; wheel input in the opposite direction is blocked, so the page cannot scroll back.
+- The long-image preview is now editable: rectangle, horizontal line, arrow, pen, mosaic brush, text and undo/redo work on the preview; annotations are rendered into the long image on save/copy/pin.
+- Cursor follows the selected tool in the preview; the hint bar shows “方向已锁定：向下 ↓ / 向上 ↑” while scrolling.
+
 ## v1.2.1 — 2026-12-01
 
 ### 中文

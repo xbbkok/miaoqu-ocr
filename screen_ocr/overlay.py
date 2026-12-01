@@ -43,6 +43,148 @@ VK_F9 = 0x78
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 
+WM_MOUSEWHEEL = 0x020A
+WH_MOUSE_LL = 14
+WM_QUIT = 0x0012
+
+
+class _MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _WheelLock:
+    """Low-level mouse hook that locks scroll capture to one direction.
+
+    Once the first wheel notch is seen the direction is fixed; wheel events
+    in the opposite direction are swallowed so the target page cannot scroll
+    back.  A dedicated thread pumps messages because low-level hooks are
+    dispatched through the installing thread's message queue.
+    """
+
+    def __init__(self, owner: "CaptureOverlay") -> None:
+        self._owner = owner
+        self._proc = None
+        self._hook = None
+        self._thread_id = None
+        self._ready = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="wheel-lock", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+        self._ready.wait(2.0)
+
+    def stop(self) -> None:
+        try:
+            if self._thread_id is not None:
+                user32 = ctypes.windll.user32
+                user32.PostThreadMessageW.argtypes = [
+                    wintypes.DWORD,
+                    wintypes.UINT,
+                    wintypes.WPARAM,
+                    wintypes.LPARAM,
+                ]
+                user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+        self._thread.join(2.0)
+
+    def _run(self) -> None:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        try:
+            self._proc = ctypes.WINFUNCTYPE(
+                ctypes.c_longlong,  # LRESULT
+                ctypes.c_int,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            )(self._callback)
+            user32.SetWindowsHookExW.argtypes = [
+                ctypes.c_int,
+                type(self._proc),
+                wintypes.HINSTANCE,
+                wintypes.DWORD,
+            ]
+            user32.SetWindowsHookExW.restype = ctypes.c_void_p
+            user32.GetMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG),
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.UINT,
+            ]
+            user32.GetMessageW.restype = ctypes.c_int
+            user32.TranslateMessage.argtypes = [
+                ctypes.POINTER(wintypes.MSG)
+            ]
+            user32.DispatchMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG)
+            ]
+            user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+            user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+            user32.CallNextHookEx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.CallNextHookEx.restype = ctypes.c_longlong  # LRESULT
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            self._thread_id = int(kernel32.GetCurrentThreadId())
+            self._hook = user32.SetWindowsHookExW(
+                WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0
+            )
+        except Exception:
+            log.debug("wheel lock hook failed", exc_info=True)
+            self._ready.set()
+            return
+        self._ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if self._hook:
+            try:
+                user32.UnhookWindowsHookEx(self._hook)
+            except Exception:
+                pass
+            self._hook = None
+
+    def _callback(self, nCode: int, wParam: int, lParam: int) -> int:
+        try:
+            owner = self._owner
+            if (
+                nCode >= 0
+                and owner._long_active
+                and int(wParam) == WM_MOUSEWHEEL
+            ):
+                data = ctypes.cast(
+                    lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)
+                ).contents
+                raw = (int(data.mouseData) >> 16) & 0xFFFF
+                delta = ctypes.c_int16(raw).value
+                if delta:
+                    if owner._long_direction == 0:
+                        owner._long_direction = 1 if delta > 0 else -1
+                        owner._worker.put(
+                            ("long_dir", owner._long_direction, None)
+                        )
+                    elif (delta > 0) != (owner._long_direction > 0):
+                        return 1  # swallow the opposite direction
+        except Exception:
+            pass
+        return int(
+            ctypes.windll.user32.CallNextHookEx(0, nCode, wParam, lParam)
+        )
+
 
 def _key_down(code: int) -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(code) & 0x8000)
@@ -137,6 +279,8 @@ class CaptureOverlay:
         self._long_hidden = False
         self._capture_excluded = False
         self._orig_exstyle = None
+        self._long_direction = 0  # 0 unlocked, +1 up, -1 down
+        self._wheel_lock: _WheelLock | None = None
 
         self._long_image: Image.Image | None = None
         self._long_base = None
@@ -408,7 +552,10 @@ class CaptureOverlay:
         )
 
     def _on_press(self, event) -> None:
-        if self.closed or self.state in (STATE_LONG, STATE_LONG_PREVIEW):
+        if self.closed or self.state == STATE_LONG:
+            return
+        if self.state == STATE_LONG_PREVIEW:
+            self._on_long_preview_press(event)
             return
         x, y = self._point(event)
         self._mouse = (x, y)
@@ -448,6 +595,21 @@ class CaptureOverlay:
             return
 
         self._begin_new_selection(x, y)
+
+    def _on_long_preview_press(self, event) -> None:
+        """Annotation tools work on the long-image preview."""
+        x, y = self._point(event)
+        self._mouse = (x, y)
+        if self._text_entry is not None:
+            self._commit_text()
+            return
+        if not self._long_view_contains(x, y):
+            return
+        if self.tool == "text":
+            self._open_text((x, y))
+            return
+        if self.tool is not None:
+            self._start_long_drawing(x, y)
 
     def _begin_new_selection(self, x: int, y: int) -> None:
         self._prev_selection = self.selection
@@ -544,6 +706,7 @@ class CaptureOverlay:
         if self.closed:
             return
         if self.state == STATE_LONG_PREVIEW:
+            self._rebuild_long_base()
             self._refresh_long()
             return
         sel = self.selection
@@ -697,14 +860,27 @@ class CaptureOverlay:
         return "break"
 
     def _on_motion(self, event) -> None:
-        if self.closed or self.state in (STATE_LONG, STATE_LONG_PREVIEW):
+        if self.closed or self.state == STATE_LONG:
             return
         x, y = self._point(event)
         self._mouse = (x, y)
+        if self.state == STATE_LONG_PREVIEW:
+            self._update_cursor(x, y)
+            return
         self._update_readout(x, y)
         self._update_cursor(x, y)
 
     def _update_cursor(self, x: int, y: int) -> None:
+        if self.state == STATE_LONG_PREVIEW:
+            if self.tool and self._long_view_contains(x, y):
+                cursor = "xterm" if self.tool == "text" else "crosshair"
+            else:
+                cursor = "arrow"
+            try:
+                self.canvas.configure(cursor=cursor)
+            except tk.TclError:
+                pass
+            return
         if self.tool == "text" and self.selection and self.selection.contains(x, y):
             cursor = "xterm"
         elif self.state in (STATE_EDIT, STATE_DRAWING) and self.selection:
@@ -745,7 +921,19 @@ class CaptureOverlay:
         return left - self.vx, top - self.vy, right - self.vx, bottom - self.vy
 
     def _show_toolbar(self) -> None:
-        if self.selection is None or self.mode != "wechat":
+        if self.mode != "wechat":
+            return
+        if self.state == STATE_LONG_PREVIEW:
+            if self._long_base is None:
+                self.toolbar.hide()
+                return
+            left, top, right, bottom = self._long_view_rect()
+            bounds = SelectionRect(left, top, right, bottom)
+            self.toolbar.place_for(
+                bounds, self.vw, self.vh, self._toolbar_work_bounds()
+            )
+            return
+        if self.selection is None:
             return
         if self.state not in (STATE_EDIT, STATE_DRAWING):
             self.toolbar.hide()
@@ -763,6 +951,7 @@ class CaptureOverlay:
         x, y = self._mouse
         self._update_cursor(x, y)
         self.focus_canvas()
+        log.info("tool selected kind=%s state=%s", tool, self.state)
 
     def set_color(self, color: str) -> None:
         self.color = color
@@ -792,9 +981,21 @@ class CaptureOverlay:
         self.canvas.delete("preview")
         self._preview()
 
+    def _start_long_drawing(self, x: int, y: int) -> None:
+        cx, cy = self._clamp_to_long_view(x, y)
+        self._drawing = True
+        self._start = (cx, cy)
+        self._points = [(cx, cy)]
+        # Stay in STATE_LONG_PREVIEW so the long image keeps showing.
+        self.canvas.delete("preview")
+        self._preview()
+
     def _on_drawing_motion(self, event) -> None:
         x, y = self._point(event)
-        cx, cy = self._clamp_to_selection(x, y)
+        if self.state == STATE_LONG_PREVIEW:
+            cx, cy = self._clamp_to_long_view(x, y)
+        else:
+            cx, cy = self._clamp_to_selection(x, y)
         if self.tool == "pen" or self.tool == "mosaic":
             self._points.append((cx, cy))
         else:
@@ -869,7 +1070,10 @@ class CaptureOverlay:
 
     def _finish_drawing(self, x: int, y: int) -> None:
         self._drawing = False
-        cx, cy = self._clamp_to_selection(x, y)
+        if self.state == STATE_LONG_PREVIEW:
+            cx, cy = self._clamp_to_long_view(x, y)
+        else:
+            cx, cy = self._clamp_to_selection(x, y)
         if self.tool != "pen" and self.tool != "mosaic":
             self._points = [self._start, (cx, cy)]
         else:
@@ -905,12 +1109,17 @@ class CaptureOverlay:
                 )
         self.canvas.delete("preview")
         self._points = []
-        self.state = STATE_EDIT
+        if self.state != STATE_LONG_PREVIEW:
+            self.state = STATE_EDIT
         if ann is not None:
+            if self.state == STATE_LONG_PREVIEW:
+                ann = self._to_long_annotation(ann)
             self.annotations.append(ann)
             self._snapshot()
         self._refresh()
         self._show_toolbar()
+        if ann is not None and self.state == STATE_LONG_PREVIEW:
+            log.info("long preview annotation added kind=%s", ann.kind)
         self.focus_canvas()
 
     def _cancel_drawing(self) -> None:
@@ -973,18 +1182,21 @@ class CaptureOverlay:
         except tk.TclError:
             pass
         if text and point is not None:
-            self.annotations.append(
-                Annotation(
-                    "text",
-                    [(point[0], point[1])],
-                    self.color,
-                    self.line_width,
-                    text=text,
-                    font_size=point[2],
-                )
+            ann = Annotation(
+                "text",
+                [(point[0], point[1])],
+                self.color,
+                self.line_width,
+                text=text,
+                font_size=point[2],
             )
+            if self.state == STATE_LONG_PREVIEW:
+                ann = self._to_long_annotation(ann)
+            self.annotations.append(ann)
             self._snapshot()
             self._refresh()
+            if self.state == STATE_LONG_PREVIEW:
+                log.info("long preview annotation added kind=text")
         self.focus_canvas()
 
     def _cancel_text(self) -> None:
@@ -1335,6 +1547,7 @@ class CaptureOverlay:
         self._long_key_state = {VK_F8: False, VK_F9: False}
         self._long_tick_count = 0
         self._long_target_hwnd = None
+        self._long_direction = 0
         self.state = STATE_LONG
         self._refresh()
         self._set_click_through(True)
@@ -1349,6 +1562,7 @@ class CaptureOverlay:
         self._destroy_long_preview()
         self._show_long_hint()
         self._show_long_preview()
+        self._start_wheel_lock()
         self._activate_selection_target()
         self.win.attributes("-topmost", True)
         self.win.lift()
@@ -1358,7 +1572,11 @@ class CaptureOverlay:
         self._long_capture_tick()
 
     @staticmethod
-    def _long_hint_text(count: int) -> str:
+    def _long_hint_text(count: int, direction: int = 0) -> str:
+        if direction > 0:
+            return f"方向已锁定：向上 ↑ · 已捕获 {count} 帧"
+        if direction < 0:
+            return f"方向已锁定：向下 ↓ · 已捕获 {count} 帧"
         return f"滚轮滚动 · 已捕获 {count} 帧"
 
     def _show_long_hint(self) -> None:
@@ -1505,6 +1723,32 @@ class CaptureOverlay:
             except tk.TclError:
                 pass
 
+    def _start_wheel_lock(self) -> None:
+        self._stop_wheel_lock()
+        lock = _WheelLock(self)
+        self._wheel_lock = lock
+        lock.start()
+        log.info("longshot wheel direction lock started")
+
+    def _stop_wheel_lock(self) -> None:
+        lock = self._wheel_lock
+        self._wheel_lock = None
+        if lock is not None:
+            lock.stop()
+
+    def _ordered_stitch_frames(self, frames) -> Image.Image:
+        """Stitch frames in scroll order; upward scrolls are flipped first."""
+        from .longshot import stitch_frames
+
+        if self._long_direction > 0:
+            frames = [
+                frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM) for frame in frames
+            ]
+            return stitch_frames(frames).transpose(
+                Image.Transpose.FLIP_TOP_BOTTOM
+            )
+        return stitch_frames(frames)
+
     def _schedule_live_preview(self) -> None:
         if not self._long_active or self._long_preview_win is None:
             return
@@ -1524,16 +1768,28 @@ class CaptureOverlay:
                 self._long_preview_seq,
                 list(self._long_frames),
                 self._long_preview_thumb_size,
+                self._long_direction,
             ),
             daemon=True,
             name="overlay-live-preview",
         ).start()
 
-    def _live_preview_job(self, seq, frames, size) -> None:
+    def _live_preview_job(self, seq, frames, size, direction) -> None:
         try:
-            from .longshot import stitch_frames
+            if direction > 0:
+                frames = [
+                    frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                    for frame in frames
+                ]
+                from .longshot import stitch_frames
 
-            image = stitch_frames(frames)
+                image = stitch_frames(frames).transpose(
+                    Image.Transpose.FLIP_TOP_BOTTOM
+                )
+            else:
+                from .longshot import stitch_frames
+
+                image = stitch_frames(frames)
             thumb = image.copy()
             thumb.thumbnail(size, Image.Resampling.LANCZOS)
             self._worker.put(
@@ -1581,7 +1837,9 @@ class CaptureOverlay:
                     if self._long_label is not None:
                         try:
                             self._long_label.configure(
-                                text=self._long_hint_text(len(self._long_frames))
+                                text=self._long_hint_text(
+                                    len(self._long_frames), self._long_direction
+                                )
                             )
                         except tk.TclError:
                             pass
@@ -1629,6 +1887,7 @@ class CaptureOverlay:
         if not self._long_active:
             return
         self._long_active = False
+        self._stop_wheel_lock()
         if self._long_tick_job is not None:
             try:
                 self.win.after_cancel(self._long_tick_job)
@@ -1664,9 +1923,7 @@ class CaptureOverlay:
             import time
 
             started = time.perf_counter()
-            from .longshot import stitch_frames
-
-            image = stitch_frames(frames)
+            image = self._ordered_stitch_frames(frames)
             log.info(
                 "longshot stitched %sx%s in %.2fs",
                 image.width,
@@ -1682,6 +1939,7 @@ class CaptureOverlay:
             return
         log.info("longshot cancelled")
         self._long_active = False
+        self._stop_wheel_lock()
         if self._long_tick_job is not None:
             try:
                 self.win.after_cancel(self._long_tick_job)
@@ -1742,7 +2000,6 @@ class CaptureOverlay:
 
     def _enter_long_preview(self, image: Image.Image) -> None:
         self._hide_progress()
-        log.info("long preview entered %sx%s", image.width, image.height)
         self._long_image = image.convert("RGB")
         self.annotations = []
         self.history = [[]]
@@ -1753,9 +2010,6 @@ class CaptureOverlay:
         self._long_scale = min(1.0, max_w / image.width)
         display_w = max(1, int(image.width * self._long_scale))
         display_h = max(1, int(image.height * self._long_scale))
-        self._long_base = image.resize(
-            (display_w, display_h), Image.Resampling.LANCZOS
-        )
         self._long_view_h = min(display_h, max_h)
         self._long_scroll = 0
         self._long_photo = None
@@ -1763,17 +2017,72 @@ class CaptureOverlay:
             left + ((right - left) - display_w) // 2,
             top + ((bottom - top) - self._long_view_h) // 2,
         )
+        log.info(
+            "long preview entered %sx%s scale=%.3f offset=%s",
+            image.width,
+            image.height,
+            self._long_scale,
+            self._long_offset,
+        )
         self.state = STATE_LONG_PREVIEW
         self.toolbar.set_tool(None)
-        self.toolbar.set_drawing_enabled(False)
+        self.toolbar.set_long_preview(True)
         self.toolbar.set_history(False, False)
         self._refresh()
-        hint = " · 滚轮查看" if display_h > self._long_view_h else ""
+        hint = " · 滚轮查看，可用工具条标注" if display_h > self._long_view_h else " · 可用工具条标注"
         self._show_toast(
             f"长图已生成：{image.width} × {image.height} 像素{hint}",
             3500,
         )
         self._bring_to_front()
+
+    def _rebuild_long_base(self) -> None:
+        """Rescale the long image with its annotations baked in."""
+        if self._long_image is None:
+            return
+        image = self._long_image
+        if self.annotations:
+            image = render_annotations(image, self.annotations)
+        self._long_base = image.resize(
+            (
+                max(1, int(image.width * self._long_scale)),
+                max(1, int(image.height * self._long_scale)),
+            ),
+            Image.Resampling.LANCZOS,
+        )
+
+    def _long_view_rect(self) -> tuple[float, float, float, float]:
+        ox, oy = self._long_offset
+        width = self._long_base.width if self._long_base is not None else 0
+        return ox, oy, ox + width, oy + self._long_view_h
+
+    def _long_view_contains(self, x: float, y: float) -> bool:
+        left, top, right, bottom = self._long_view_rect()
+        return left <= x <= right and top <= y <= bottom
+
+    def _clamp_to_long_view(self, x: float, y: float) -> tuple[float, float]:
+        left, top, right, bottom = self._long_view_rect()
+        return (
+            min(max(float(x), left), max(left, right - 1)),
+            min(max(float(y), top), max(top, bottom - 1)),
+        )
+
+    def _to_long_annotation(self, ann: Annotation) -> Annotation:
+        """Convert canvas-space annotation into long-image pixels."""
+        scale = max(0.01, self._long_scale)
+        ox, oy = self._long_offset
+        points = [
+            ((px - ox) / scale, (py - oy + self._long_scroll) / scale)
+            for px, py in ann.points
+        ]
+        return Annotation(
+            ann.kind,
+            points,
+            ann.color,
+            max(1, int(round(ann.width / scale))),
+            ann.text,
+            max(8, int(round(ann.font_size / scale))),
+        )
 
     def _refresh_long(self) -> None:
         if self._long_base is None:
@@ -2091,6 +2400,18 @@ class CaptureOverlay:
                             height,
                             count,
                         )
+                elif kind == "long_dir":
+                    _, direction, _ = event
+                    if self._long_label is not None:
+                        try:
+                            self._long_label.configure(
+                                text=self._long_hint_text(
+                                    len(self._long_frames), direction
+                                )
+                            )
+                        except tk.TclError:
+                            pass
+                    log.info("longshot scroll direction locked dir=%s", direction)
         except queue.Empty:
             pass
         self._poll_job = self.win.after(80, self._poll_worker)
@@ -2146,6 +2467,7 @@ class CaptureOverlay:
                 setattr(self, attr, None)
         self._long_active = False
         self._long_preview_running = False
+        self._stop_wheel_lock()
         self._destroy_long_hint()
         self._destroy_long_preview()
         panel = self._panel

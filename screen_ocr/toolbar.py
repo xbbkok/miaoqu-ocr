@@ -248,6 +248,19 @@ class Toolbar(tk.Frame):
             self._options_row.pack_forget()
             self.current_tool = None
 
+    def set_long_preview(self, drawing: bool) -> None:
+        """Long-image preview: annotation tools on, capture actions off."""
+        state = "normal" if drawing else "disabled"
+        for btn in self._tool_buttons.values():
+            btn.configure(state=state)
+        for key in ("undo", "redo"):
+            self._action_buttons[key].configure(state=state)
+        for key in ("scroll", "redact", "ocr"):
+            self._action_buttons[key].configure(state="disabled")
+        if not drawing:
+            self._options_row.pack_forget()
+            self.current_tool = None
+
     # -------------------------------------------------------------- placement
     def place_for(self, selection, screen_w: int, screen_h: int, work=None) -> None:
         self.place(x=0, y=0)
