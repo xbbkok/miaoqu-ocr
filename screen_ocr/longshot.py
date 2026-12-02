@@ -14,18 +14,28 @@ then scored over the whole overlap with a clipped mean difference.  Averaging
 content — text lines, list rows, chat bubbles — aligned at the true offset
 instead of one line pitch off; clipping stops a small animated patch from
 dominating.  When relative alignment fails the absolute match against the
-canvas tail is used as a fallback.  A sticky header is detected row by row and
-excluded from matching.  The overlap zone is crossfaded so small errors do not
-leave a visible seam.  Blank frames and frames nearly identical to the
-previous one are dropped; the output is capped at ``max_height``.
+canvas tail is used as a fallback.
+
+Fixed UI that never scrolls (an app title bar, a sticky date pill, a chat
+input bar) would otherwise be stamped once per captured frame and repeat
+through the long image.  Rows that stay identical at the same position across
+most frame pairs are therefore detected up front and cut out of every frame.
+
+The overlap zone is crossfaded so small errors do not leave a visible seam.
+Blank frames and frames nearly identical to the previous one are dropped; the
+output is capped at ``max_height``.
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 from PIL import Image
 
 __all__ = ["stitch_frames"]
+
+log = logging.getLogger("miaoqu_ocr.longshot")
 
 MATCH_WIDTH = 360  # width used for the coarse template match
 MIN_OVERLAP = 16  # overlap (rows) below this is not trusted
@@ -38,6 +48,10 @@ TAIL_MIN_ROWS = 1200  # greyscale canvas history kept for matching
 STRIPES = (0.12, 0.45, 0.78)  # template stripe centres, fraction of height
 REL_SCORE_MIN = 0.4  # TM_CCOEFF_NORMED below this rejects a relative shift
 SCORE_CAP = 30.0  # per-pixel difference is clipped here before averaging
+STATIC_MAD = 1.5  # rows at the same position this similar across two frames
+STATIC_MIN_ROWS = 10  # shortest fixed-UI band worth cutting out
+STATIC_GAP = 4  # tolerate a few changed rows inside one fixed band
+STATIC_MAX_SHARE = 0.45  # never cut more than this share of the frame
 
 
 def _gray(rgb: np.ndarray) -> np.ndarray:
@@ -199,6 +213,97 @@ def _row_weights(gray: np.ndarray) -> np.ndarray:
     sample = gray[:, ::step].astype(np.int16)
     edge = np.abs(np.diff(sample, axis=1)).mean(axis=1)
     return 1.0 + 3.0 * edge
+
+
+def _same_position_bands(prev: np.ndarray, cur: np.ndarray) -> list[tuple[int, int]]:
+    """Row bands that are identical at the same y in two consecutive frames.
+
+    A band that never moves while the page scrolls is fixed UI (title bar,
+    sticky header, input bar).  Short gaps are bridged so a blinking caret or
+    a changing timestamp inside the band does not split it.
+    """
+    h, w = prev.shape
+    if h < STATIC_MIN_ROWS:
+        return []
+    step = max(1, w // 160)
+    diff = np.abs(
+        prev[:, ::step].astype(np.int16) - cur[:, ::step].astype(np.int16)
+    ).mean(axis=1)
+    same = diff <= STATIC_MAD
+    bands: list[tuple[int, int]] = []
+    start: int | None = None
+    gap = 0
+    for y in range(h):
+        if same[y]:
+            if start is None:
+                start = y
+            gap = 0
+            continue
+        if start is None:
+            continue
+        gap += 1
+        if gap > STATIC_GAP:
+            end = y - gap + 1
+            if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.7:
+                bands.append((start, end))
+            start = None
+            gap = 0
+    if start is not None:
+        end = h
+        if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.7:
+            bands.append((start, end))
+    return bands
+
+
+def _detect_static_bands(grays: list[np.ndarray]) -> list[tuple[int, int]]:
+    """Fixed UI bands that persist across most consecutive frame pairs."""
+    if len(grays) < 2:
+        return []
+    h = grays[0].shape[0]
+    votes = np.zeros(h, dtype=np.int32)
+    pairs = 0
+    for prev, cur in zip(grays, grays[1:]):
+        if prev.shape != cur.shape:
+            continue
+        if _near_dup(prev, cur):
+            continue  # paused: everything "matches", no information
+        pairs += 1
+        for s, e in _same_position_bands(prev, cur):
+            votes[s:e] += 1
+    if pairs == 0:
+        return []
+    need = 1 if pairs == 1 else max(2, (pairs + 1) // 2)
+    keep = votes >= need
+    # Bridge tiny gaps between voted bands.
+    bands: list[tuple[int, int]] = []
+    start: int | None = None
+    gap = 0
+    for y in range(h):
+        if keep[y]:
+            if start is None:
+                start = y
+            gap = 0
+            continue
+        if start is None:
+            continue
+        gap += 1
+        if gap > STATIC_GAP:
+            bands.append((start, y - gap + 1))
+            start = None
+            gap = 0
+    if start is not None:
+        bands.append((start, h))
+    # Drop blank bands: removing invisible gaps only shortens the page.
+    result: list[tuple[int, int]] = []
+    for s, e in bands:
+        seg = grays[0][s:e]
+        if float(seg.std()) < 2.0 and float(seg.mean()) > 250.0:
+            continue
+        result.append((s, e))
+    total = sum(e - s for s, e in result)
+    if total > int(h * STATIC_MAX_SHARE):
+        return []
+    return result
 
 
 def _shift_candidates(prev: np.ndarray, cur: np.ndarray, header: int) -> set[int]:
@@ -442,6 +547,32 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     if max_height <= 0:
         raise ValueError("max_height must be positive")
 
+    rgb_frames: list[np.ndarray] = []
+    grays: list[np.ndarray] = []
+    for frame in frames:
+        rgb = np.array(frame.convert("RGB"), dtype=np.uint8)
+        if rgb.shape[0] == 0:
+            continue
+        rgb_frames.append(rgb)
+        grays.append(_gray(rgb))
+    if not rgb_frames:
+        return Image.new("RGB", (width, 0))
+
+    # Cut out fixed UI (title bar, sticky header, input bar) once, so it is not
+    # stamped again for every captured frame.
+    static_bands = _detect_static_bands(grays)
+    if static_bands:
+        keep = np.ones(grays[0].shape[0], dtype=bool)
+        for s, e in static_bands:
+            keep[s:e] = False
+        rgb_frames = [rgb[keep] for rgb in rgb_frames]
+        grays = [gray[keep] for gray in grays]
+        log.info(
+            "longshot removed static UI bands=%s rows=%s",
+            static_bands,
+            int((~keep).sum()),
+        )
+
     canvas = np.zeros((max_height, width, 3), dtype=np.uint8)
     canvas_h = 0
     tail = np.zeros((0, width), dtype=np.uint8)
@@ -449,12 +580,10 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     prev_gray: np.ndarray | None = None
     last_shift: int | None = None
 
-    for frame in frames:
-        rgb = np.array(frame.convert("RGB"), dtype=np.uint8)
+    for rgb, gray in zip(rgb_frames, grays):
         h = rgb.shape[0]
         if h == 0:
             continue
-        gray = _gray(rgb)
 
         if canvas_h == 0:  # first non-empty frame
             h = min(h, max_height)

@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## v1.2.5 — 2026-12-02
+
+### 中文
+
+- 新增固定区域识别：应用标题栏、吸顶日期/标签、聊天输入栏等**不随页面滚动**的区域会在拼接前统一剔除，不再每帧重复印在长图里。
+- 修复长图中间出现重复的顶栏/输入栏、以及固定区域把内容割裂的问题。
+- 启动日志新增版本号，便于排查。
+
+### English
+
+- Added fixed-UI detection: app title bars, sticky headers/labels and chat input bars that never scroll are cut out before stitching, so they are no longer stamped once per captured frame.
+- Fixed repeated title/input bars and the content breaks they caused in the middle of long images.
+- The startup log now records the app version for easier diagnosis.
+
 ## v1.2.4 — 2026-12-02
 
 ### 中文

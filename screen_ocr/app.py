@@ -400,6 +400,7 @@ def _setup_logging() -> None:
 def main() -> None:
     ui.enable_dpi_awareness()
     _setup_logging()
+    logging.info("%s %s starting", ui.APP_NAME, ui.VERSION)
     if not single_instance.acquire():
         if not single_instance.send_capture():
             ctypes.windll.user32.MessageBoxW(
