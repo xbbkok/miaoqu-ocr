@@ -6,16 +6,17 @@ RGB image.
 
 Algorithm
 ---------
-A short greyscale history of the canvas tail (a few frames' worth of rows) is
-kept.  Rows at the top of the frame that did not move since the previous
-frame are treated as a sticky header and used as the template start line.  A
-few horizontal stripes are located in the canvas with ``cv2.matchTemplate``
-(normalised cross-correlation) at reduced width, then the rough offset is
-refined at full resolution.  A candidate is accepted only when the median
-per-row absolute difference over the overlap is small.  The new bottom strip
-is appended.  Frames that are blank, nearly identical to the previous one, or
-whose overlap cannot be trusted are skipped or appended whole.  The output is
-capped at ``max_height``.
+Consecutive frames share the most content, so each new frame is first aligned
+*relative to the previous frame*: a stripe from the middle of the previous
+frame is searched in the upper part of the new one (content moves up when the
+page scrolls down), giving the per-step shift directly.  The shift is accepted
+only when the median per-row absolute difference over the overlap is small.
+When that fails (animations, featureless stripes) the old absolute match
+against the canvas tail is used as a fallback, and only as a last resort is
+the frame appended whole.  A sticky header is detected row by row and excluded
+from matching.  The overlap zone is crossfaded so small errors do not leave a
+visible seam.  Blank frames and frames nearly identical to the previous one
+are dropped; the output is capped at ``max_height``.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ HEADER_MAD = 2.0  # leading rows this similar to the previous frame are sticky
 HEADER_MAX = 0.25  # never treat more than this fraction as a sticky header
 TAIL_MIN_ROWS = 1200  # greyscale canvas history kept for matching
 STRIPES = (0.12, 0.45, 0.78)  # template stripe centres, fraction of height
+REL_SCORE_MIN = 0.4  # TM_CCOEFF_NORMED below this rejects a relative shift
 
 
 def _gray(rgb: np.ndarray) -> np.ndarray:
@@ -114,6 +116,113 @@ def _row_mad(
     b = tail[start : start + overlap, ::step]
     diff = cv2.absdiff(a, b)
     return float(np.median(diff.mean(axis=1, dtype=np.float32)))
+
+
+def _overlap_mad(prev: np.ndarray, cur: np.ndarray, shift: int) -> float | None:
+    """Median per-row |diff| assuming ``cur`` is ``prev`` shifted up ``shift``."""
+    overlap = prev.shape[0] - shift
+    if overlap < MIN_OVERLAP:
+        return None
+    step = max(1, prev.shape[1] // 400)
+    a = prev[shift:, ::step].astype(np.int16)
+    b = cur[:overlap, ::step].astype(np.int16)
+    diff = np.abs(a - b)
+    return float(np.median(diff.mean(axis=1, dtype=np.float32)))
+
+
+def _phase_shift(prev: np.ndarray, cur: np.ndarray) -> int | None:
+    """Coarse shift estimate between consecutive frames via phase correlation.
+
+    Handles large scroll jumps where a template stripe would have scrolled out
+    of view.  Returns the row shift (positive = content moved up) or ``None``.
+    """
+    import cv2
+
+    h, w = prev.shape
+    small_h = 96
+    scale_y = small_h / h
+    sw = max(32, int(round(w * scale_y)))
+    a = cv2.resize(
+        prev, (sw, small_h), interpolation=cv2.INTER_AREA
+    ).astype(np.float32)
+    b = cv2.resize(
+        cur, (sw, small_h), interpolation=cv2.INTER_AREA
+    ).astype(np.float32)
+    a -= a.mean()
+    b -= b.mean()
+    try:
+        (_dx, dy), response = cv2.phaseCorrelate(a, b)
+    except cv2.error:
+        return None
+    if response < 0.02:
+        return None
+    return int(round(-dy / scale_y))
+
+
+def _relative_shift(
+    prev: np.ndarray, cur: np.ndarray, header: int = 0
+) -> int | None:
+    """Vertical shift between consecutive frames (positive = content moved up).
+
+    Candidate shifts are collected from a coarse phase-correlation estimate and
+    from ``cv2.matchTemplate`` stripes searched over the whole upper part of
+    ``cur`` (bottom-most stripe first, so large jumps stay covered).  The
+    candidate with the smallest full-resolution overlap difference wins:
+    consecutive frames share most content, so the true shift always has the
+    cleanest overlap.
+    """
+    import cv2
+
+    h, w = prev.shape
+    if h < 48 or prev.shape != cur.shape:
+        return None
+    d0 = _phase_shift(prev, cur)
+    target_w = min(w, MATCH_WIDTH)
+    prev_s = _shrink(prev, target_w)
+    cur_s = _shrink(cur, target_w)
+    sy = prev_s.shape[0] / h
+    candidates: set[int] = set()
+    if d0 is not None and 0 < d0 < h:
+        candidates.add(d0)
+    # Bottom-most stripe first: it stays visible for the largest shifts.
+    for tf, tb in ((0.85, 0.99), (0.55, 0.9), (0.35, 0.7), (0.15, 0.5)):
+        top = max(header + 4, int(h * tf))
+        bot = min(h - 4, int(h * tb))
+        if bot - top < 16:
+            continue
+        top_s, bot_s = int(round(top * sy)), int(round(bot * sy))
+        template = prev_s[top_s:bot_s]
+        if float(template.std()) < 4.0:
+            continue
+        # Content moved up: the template top in ``cur`` must be at or above
+        # its position in ``prev``, so only the upper part needs searching.
+        region = cur_s[0 : top_s + (bot_s - top_s)]
+        if region.shape[0] < template.shape[0]:
+            continue
+        res = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        for idx in np.argsort(res.ravel())[::-1][:3]:
+            score = float(res.ravel()[idx])
+            if score < REL_SCORE_MIN:
+                break
+            row = int(idx) // res.shape[1]
+            d = int(round(top - row / sy))
+            if 0 < d < h:
+                candidates.add(d)
+
+    if not candidates:
+        return None
+    # The true shift has the smallest overlap difference; wrong offsets on
+    # repeating/smooth content are close but never better.
+    best_d: int | None = None
+    best_mad: float | None = None
+    for d in sorted(candidates):
+        mad = _overlap_mad(prev, cur, d)
+        if mad is None:
+            continue
+        if best_mad is None or mad < best_mad - 0.02:
+            best_mad, best_d = mad, d
+    return best_d
 
 
 def _match_offset(
@@ -220,8 +329,9 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
 
     An empty ``frames`` list raises ``ValueError``; a single frame is returned
     as RGB (cropped to ``max_height``).  Blank frames and frames nearly
-    identical to the previous one are dropped.  When no reliable overlap can be
-    found the frame is appended whole.
+    identical to the previous one are dropped.  Each frame is aligned first
+    relative to the previous frame (validated by the overlap difference), then
+    against the canvas tail; only when both fail is it appended whole.
     """
     if not frames:
         raise ValueError("stitch_frames() requires at least one frame")
@@ -234,7 +344,7 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     if max_height <= 0:
         raise ValueError("max_height must be positive")
 
-    blocks: list[np.ndarray] = []
+    canvas = np.zeros((max_height, width, 3), dtype=np.uint8)
     canvas_h = 0
     tail = np.zeros((0, width), dtype=np.uint8)
     tail_top = 0
@@ -248,9 +358,9 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
         gray = _gray(rgb)
 
         if canvas_h == 0:  # first non-empty frame
-            rgb = rgb[:max_height]
-            blocks.append(rgb)
-            canvas_h = rgb.shape[0]
+            h = min(h, max_height)
+            canvas[:h] = rgb[:h]
+            canvas_h = h
             tail = gray[:canvas_h][-(max(TAIL_MIN_ROWS, 3 * canvas_h)) :]
             tail_top = canvas_h - tail.shape[0]
             prev_gray = gray
@@ -262,34 +372,63 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
             continue
 
         header = _header_rows(prev_gray, gray)
-        offset = _match_offset(tail, tail_top, canvas_h, gray, header)
-        overlap = 0 if offset is None else canvas_h - offset
-        if offset is not None and overlap >= h:
-            prev_gray = gray  # frame is already contained in the canvas
-            continue
-        if overlap < MIN_OVERLAP:
-            overlap = 0
 
-        new = rgb[overlap:]
-        if new.shape[0] == 0:
+        # 1) align relative to the previous frame; consecutive frames share
+        # the most content, so this shift is the most trustworthy.  The shift
+        # is the scroll distance: overlap = frame height - shift.
+        overlap = 0
+        shift = _relative_shift(prev_gray, gray, header)
+        if shift is not None:
+            mad = _overlap_mad(prev_gray, gray, shift)
+            if mad is not None and mad <= MAX_MAD:
+                overlap = h - shift
+
+        # 2) fallback: absolute match against the canvas tail.
+        if overlap == 0:
+            offset = _match_offset(tail, tail_top, canvas_h, gray, header)
+            if offset is not None:
+                overlap = canvas_h - offset
+                if overlap >= h:
+                    prev_gray = gray  # frame already contained in the canvas
+                    continue
+                if overlap < MIN_OVERLAP:
+                    overlap = 0
+
+        new_rows = rgb[overlap:]
+        if new_rows.shape[0] == 0:
             prev_gray = gray
             continue
         room = max_height - canvas_h
         if room <= 0:
             break
-        if new.shape[0] > room:
-            new = new[:room]
-        blocks.append(new)
-        canvas_h += new.shape[0]
+        n = min(new_rows.shape[0], room)
+
+        # The frame starts at canvas_h - overlap; its rows [0, overlap) cover
+        # content the canvas already has, and rows [overlap, h) are new.
+        # Crossfade the overlap zone so small alignment errors leave no seam.
+        if overlap > canvas_h:
+            overlap = canvas_h
+        start = canvas_h - overlap
+        if overlap > 0:
+            zone = min(overlap, start)
+            if zone > 0:
+                weights = (np.arange(zone, dtype=np.float64) + 1.0) / (zone + 1.0)
+                old = canvas[start : start + zone].astype(np.float64)
+                fresh = rgb[:zone].astype(np.float64)
+                canvas[start : start + zone] = np.round(
+                    old * (1.0 - weights[:, None, None])
+                    + fresh * weights[:, None, None]
+                ).astype(np.uint8)
+        canvas[start + overlap : start + overlap + n] = new_rows[:n]
+        canvas_h = start + overlap + n
         tail = _append_tail(
-            tail, gray[overlap : overlap + new.shape[0]], max(TAIL_MIN_ROWS, 3 * h)
+            tail, gray[overlap : overlap + n], max(TAIL_MIN_ROWS, 3 * h)
         )
         tail_top = canvas_h - tail.shape[0]
         prev_gray = gray
         if canvas_h >= max_height:
             break
 
-    if not blocks:
+    if canvas_h <= 0:
         return Image.new("RGB", (width, 0))
-    out = blocks[0] if len(blocks) == 1 else np.concatenate(blocks, axis=0)
-    return Image.fromarray(np.ascontiguousarray(out))
+    return Image.fromarray(np.ascontiguousarray(canvas[:canvas_h]))

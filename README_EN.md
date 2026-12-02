@@ -33,10 +33,10 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
 
 | File | Description |
 |---|---|
-| `MiaoQuOCR-1.2.2-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
-| `MiaoQuOCR-1.2.2-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
-| `MiaoQuOCR-1.2.2-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
-| `MiaoQuOCR-1.2.2-source.zip` | Source archive (model weights not included) |
+| `MiaoQuOCR-1.2.3-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
+| `MiaoQuOCR-1.2.3-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
+| `MiaoQuOCR-1.2.3-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
+| `MiaoQuOCR-1.2.3-source.zip` | Source archive (model weights not included) |
 | `SHA256SUMS.txt` | Release file checksums |
 
 **Requirements**: Windows 10/11 64-bit. The installer installs for the current user and does not need admin rights.

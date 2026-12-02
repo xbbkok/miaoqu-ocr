@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## v1.2.3 — 2026-12-02
+
+### 中文
+
+- 重写长截图拼接算法：优先按相邻帧对齐（重叠区逐行差值校验 + 相位相关 + 多条纹模板），重叠区渐变融合，修复长图内容重复、错位、接缝明显的问题。
+- 修复新帧落位用错基准（写到画布末尾而非重叠起点）导致的重复段落。
+- 支持大跳跃滚动（接近半屏以上）：底部条纹优先匹配，逐行差值挑选真正重叠位置。
+- 周期性内容（表格、列表、分隔线）不再匹配到错误的重复行。
+- 向上滚动方向同样正确拼接。
+- 修复 toolbar.py 文件头多余 BOM 导致的启动失败。
+
+### English
+
+- Rewrote the long-capture stitching: consecutive frames are aligned first (row-difference validation + phase correlation + multi-stripe templates), with a crossfaded overlap, fixing duplicated/misaligned content and visible seams.
+- Fixed new frames being placed at the canvas end instead of the overlap start, which produced repeated blocks.
+- Large scroll jumps (near half a screen or more) now stitch correctly: the bottom-most stripe is matched first and row differences pick the true overlap.
+- Periodic content (tables, lists, separators) no longer matches the wrong repeated rows.
+- Upward scrolling now stitches correctly as well.
+- Removed a stray BOM at the top of `toolbar.py` that broke startup.
+
 ## v1.2.2 — 2026-12-01
 
 ### 中文

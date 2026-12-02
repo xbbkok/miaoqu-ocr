@@ -1,4 +1,4 @@
-﻿"""Dark icon toolbar that follows the screenshot selection."""
+"""Dark icon toolbar that follows the screenshot selection."""
 
 from __future__ import annotations
 
