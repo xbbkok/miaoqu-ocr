@@ -172,6 +172,9 @@ class _WheelLock:
                 raw = (int(data.mouseData) >> 16) & 0xFFFF
                 delta = ctypes.c_int16(raw).value
                 if delta:
+                    # Ask for an immediate frame so a fast flick cannot jump
+                    # further than one frame height between captures.
+                    owner._wheel_pending = True
                     if owner._long_direction == 0:
                         owner._long_direction = 1 if delta > 0 else -1
                         owner._worker.put(
@@ -280,6 +283,7 @@ class CaptureOverlay:
         self._capture_excluded = False
         self._orig_exstyle = None
         self._long_direction = 0  # 0 unlocked, +1 up, -1 down
+        self._wheel_pending = False
         self._wheel_lock: _WheelLock | None = None
 
         self._long_image: Image.Image | None = None
@@ -1559,6 +1563,7 @@ class CaptureOverlay:
         self._long_preview_done_seq = 0
         self._long_preview_started = 0.0
         self._long_live_count = 0
+        self._wheel_pending = False
         self._destroy_long_preview()
         self._show_long_hint()
         self._show_long_preview()
@@ -1817,9 +1822,12 @@ class CaptureOverlay:
 
         # Sample the finish/cancel keys often (50 ms) but only grab a frame
         # every fifth tick, so a quick F8/F9 tap is not missed.
-        capture = self._long_tick_count % 5 == 0
+        # Grab every 150 ms, or immediately after a wheel notch, so a fast
+        # flick cannot jump further than the frame height between captures.
+        capture = self._long_tick_count % 3 == 0 or self._wheel_pending
         self._long_tick_count += 1
         if capture:
+            self._wheel_pending = False
             frame = self._grab_frame()
             if frame is not None:
                 self._show_live_frame(frame)

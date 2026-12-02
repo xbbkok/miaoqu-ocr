@@ -1,5 +1,21 @@
 # 更新日志 / Changelog
 
+## v1.2.4 — 2026-12-02
+
+### 中文
+
+- 重写长截图对齐核心：逐行穷举扫描 + 加权截断差值打分，修复文字/表格/聊天等**周期性内容**匹配到相邻重复行、导致长图错位与接缝的问题。
+- 拼接点重叠区渐变融合，减小亚像素误差造成的横线接缝。
+- 抓帧间隔从 250ms 缩短到 150ms，并在每次滚轮事件后立即补抓一帧，避免快速滚动超过一帧高度造成漏拼。
+- 方向锁定与长图编辑保持不变。
+
+### English
+
+- Rewrote the long-capture alignment core: exhaustive one-row scanning plus a weighted clipped-difference score, fixing misalignment on **periodic content** such as text lines, tables and chats (where matching used to land one repeated line off).
+- Crossfaded overlap at every join removes sub-pixel seams.
+- Frame grabbing is now every 150 ms and an extra grab fires right after each wheel notch, so a fast flick cannot jump beyond one frame height.
+- Direction lock and editable long preview are unchanged.
+
 ## v1.2.3 — 2026-12-02
 
 ### 中文

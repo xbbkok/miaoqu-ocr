@@ -7,16 +7,17 @@ RGB image.
 Algorithm
 ---------
 Consecutive frames share the most content, so each new frame is first aligned
-*relative to the previous frame*: a stripe from the middle of the previous
-frame is searched in the upper part of the new one (content moves up when the
-page scrolls down), giving the per-step shift directly.  The shift is accepted
-only when the median per-row absolute difference over the overlap is small.
-When that fails (animations, featureless stripes) the old absolute match
-against the canvas tail is used as a fallback, and only as a last resort is
-the frame appended whole.  A sticky header is detected row by row and excluded
-from matching.  The overlap zone is crossfaded so small errors do not leave a
-visible seam.  Blank frames and frames nearly identical to the previous one
-are dropped; the output is capped at ``max_height``.
+*relative to the previous frame*.  Candidate shifts come from a coarse
+exhaustive scan, phase correlation and template stripes; every candidate is
+then scored over the whole overlap with a clipped mean difference.  Averaging
+(not taking the median) plus clipping is what keeps periodically repeated
+content — text lines, list rows, chat bubbles — aligned at the true offset
+instead of one line pitch off; clipping stops a small animated patch from
+dominating.  When relative alignment fails the absolute match against the
+canvas tail is used as a fallback.  A sticky header is detected row by row and
+excluded from matching.  The overlap zone is crossfaded so small errors do not
+leave a visible seam.  Blank frames and frames nearly identical to the
+previous one are dropped; the output is capped at ``max_height``.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ HEADER_MAX = 0.25  # never treat more than this fraction as a sticky header
 TAIL_MIN_ROWS = 1200  # greyscale canvas history kept for matching
 STRIPES = (0.12, 0.45, 0.78)  # template stripe centres, fraction of height
 REL_SCORE_MIN = 0.4  # TM_CCOEFF_NORMED below this rejects a relative shift
+SCORE_CAP = 30.0  # per-pixel difference is clipped here before averaging
 
 
 def _gray(rgb: np.ndarray) -> np.ndarray:
@@ -159,32 +161,97 @@ def _phase_shift(prev: np.ndarray, cur: np.ndarray) -> int | None:
     return int(round(-dy / scale_y))
 
 
-def _relative_shift(
-    prev: np.ndarray, cur: np.ndarray, header: int = 0
-) -> int | None:
-    """Vertical shift between consecutive frames (positive = content moved up).
+def _clipped_score(
+    prev: np.ndarray,
+    cur: np.ndarray,
+    shift: int,
+    weights: np.ndarray | None = None,
+) -> float | None:
+    """Weighted mean |diff| over the whole overlap, each pixel clipped.
 
-    Candidate shifts are collected from a coarse phase-correlation estimate and
-    from ``cv2.matchTemplate`` stripes searched over the whole upper part of
-    ``cur`` (bottom-most stripe first, so large jumps stay covered).  The
-    candidate with the smallest full-resolution overlap difference wins:
-    consecutive frames share most content, so the true shift always has the
-    cleanest overlap.
+    Clipping keeps an animated patch from dominating.  Averaging over all rows
+    (instead of the median) makes content that is *unique* to one position
+    decisive, so periodically repeated rows cannot tie at every line-pitch
+    offset.  Weights emphasise rows with real edges, so blank stretches cannot
+    win by matching nothing.
     """
+    overlap = prev.shape[0] - shift
+    if overlap < MIN_OVERLAP:
+        return None
+    diff = np.abs(
+        prev[shift:].astype(np.int16) - cur[:overlap].astype(np.int16)
+    )
+    diff = np.minimum(diff, SCORE_CAP)
+    if weights is None:
+        return float(diff.mean())
+    w = weights[shift:].astype(np.float64)
+    total = float(w.sum())
+    if total <= 0:
+        return float(diff.mean())
+    return float((diff.mean(axis=1) * w).sum() / total)
+
+
+def _row_weights(gray: np.ndarray) -> np.ndarray:
+    """Per-row weight: blank rows ~1, rows with text/edges much higher."""
+    if gray.shape[1] < 2:
+        return np.ones(gray.shape[0], dtype=np.float64)
+    step = max(1, gray.shape[1] // 120)
+    sample = gray[:, ::step].astype(np.int16)
+    edge = np.abs(np.diff(sample, axis=1)).mean(axis=1)
+    return 1.0 + 3.0 * edge
+
+
+def _shift_candidates(prev: np.ndarray, cur: np.ndarray, header: int) -> set[int]:
+    """Candidate shifts: exhaustive coarse scan, refined minima, stripes, phase."""
     import cv2
 
     h, w = prev.shape
-    if h < 48 or prev.shape != cur.shape:
-        return None
+    lo = 1
+    # A very fast flick can move most of a frame; allow up to 88% but keep a
+    # slice for verification.
+    hi = h - max(MIN_OVERLAP, int(h * 0.12))
+    if hi <= lo:
+        return set()
+    candidates: set[int] = set()
     d0 = _phase_shift(prev, cur)
+    if d0 is not None and lo < d0 < hi:
+        candidates.add(int(d0))
+
+    # Exhaustive scan at one-row resolution on a narrow copy.  The optimum is
+    # only a pixel or two wide, so a coarser grid would miss it entirely on
+    # pages whose layout repeats with a period that is not a multiple of the
+    # grid step.
+    colstep = max(1, w // 32)
+    ps = prev[:, ::colstep]
+    cs = cur[:, ::colstep]
+    weights = _row_weights(ps)
+    scores: list[tuple[float, int]] = []
+    for d in range(lo, hi + 1):
+        score = _clipped_score(ps, cs, d, weights)
+        if score is not None:
+            scores.append((score, d))
+    if scores:
+        best = min(s for s, _ in scores)
+        clusters: list[int] = []
+        for score, d in sorted(scores):
+            if score > best * 1.5 + 0.05:
+                break
+            if all(abs(d - other) > 6 for other in clusters):
+                clusters.append(d)
+            if len(clusters) >= 8:
+                break
+        for d in clusters:
+            for off in range(-6, 7):
+                cand = d + off
+                if lo <= cand <= hi:
+                    candidates.add(cand)
+
+    # Template stripes also catch large jumps; periodic false matches are
+    # resolved by the weighted score later.
     target_w = min(w, MATCH_WIDTH)
     prev_s = _shrink(prev, target_w)
     cur_s = _shrink(cur, target_w)
     sy = prev_s.shape[0] / h
-    candidates: set[int] = set()
-    if d0 is not None and 0 < d0 < h:
-        candidates.add(d0)
-    # Bottom-most stripe first: it stays visible for the largest shifts.
     for tf, tb in ((0.85, 0.99), (0.55, 0.9), (0.35, 0.7), (0.15, 0.5)):
         top = max(header + 4, int(h * tf))
         bot = min(h - 4, int(h * tb))
@@ -194,35 +261,66 @@ def _relative_shift(
         template = prev_s[top_s:bot_s]
         if float(template.std()) < 4.0:
             continue
-        # Content moved up: the template top in ``cur`` must be at or above
-        # its position in ``prev``, so only the upper part needs searching.
         region = cur_s[0 : top_s + (bot_s - top_s)]
         if region.shape[0] < template.shape[0]:
             continue
         res = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
         res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
         for idx in np.argsort(res.ravel())[::-1][:3]:
-            score = float(res.ravel()[idx])
-            if score < REL_SCORE_MIN:
+            if float(res.ravel()[idx]) < REL_SCORE_MIN:
                 break
             row = int(idx) // res.shape[1]
             d = int(round(top - row / sy))
-            if 0 < d < h:
+            if lo <= d <= hi:
                 candidates.add(d)
+    return candidates
 
+
+def _relative_shift(
+    prev: np.ndarray,
+    cur: np.ndarray,
+    header: int = 0,
+    prior: int | None = None,
+) -> int | None:
+    """Vertical shift between consecutive frames (positive = content moved up).
+
+    Candidates come from an exhaustive coarse scan, refined minima, phase
+    correlation and template stripes; each is scored over the whole overlap
+    with a weighted clipped difference, so periodically repeated rows (text
+    lines, list items, chat bubbles) align at the true offset rather than one
+    line pitch away.
+
+    Periodically identical content can still leave several perfect candidates.
+    That ambiguity is genuine, so the recent scroll step (``prior``) decides:
+    captures are a few hundred milliseconds apart and wheel scrolling changes
+    speed slowly.  Without a prior the smaller shift wins, which verifies a
+    larger overlap.
+    """
+    h, w = prev.shape
+    if h < 48 or prev.shape != cur.shape:
+        return None
+    candidates = _shift_candidates(prev, cur, header)
     if not candidates:
         return None
-    # The true shift has the smallest overlap difference; wrong offsets on
-    # repeating/smooth content are close but never better.
-    best_d: int | None = None
-    best_mad: float | None = None
+
+    step = max(1, w // 160)
+    ps = prev[:, ::step]
+    cs = cur[:, ::step]
+    weights = _row_weights(ps)
+    scored: list[tuple[float, int]] = []
     for d in sorted(candidates):
-        mad = _overlap_mad(prev, cur, d)
-        if mad is None:
-            continue
-        if best_mad is None or mad < best_mad - 0.02:
-            best_mad, best_d = mad, d
-    return best_d
+        score = _clipped_score(ps, cs, d, weights)
+        if score is not None:
+            scored.append((score, d))
+    if not scored:
+        return None
+    best = min(score for score, _ in scored)
+    tied = [d for score, d in scored if score <= best + 0.02]
+    if len(tied) == 1:
+        return tied[0]
+    if prior is not None:
+        return min(tied, key=lambda d: (abs(d - prior), d))
+    return min(tied)
 
 
 def _match_offset(
@@ -349,6 +447,7 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     tail = np.zeros((0, width), dtype=np.uint8)
     tail_top = 0
     prev_gray: np.ndarray | None = None
+    last_shift: int | None = None
 
     for frame in frames:
         rgb = np.array(frame.convert("RGB"), dtype=np.uint8)
@@ -377,11 +476,12 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
         # the most content, so this shift is the most trustworthy.  The shift
         # is the scroll distance: overlap = frame height - shift.
         overlap = 0
-        shift = _relative_shift(prev_gray, gray, header)
+        shift = _relative_shift(prev_gray, gray, header, last_shift)
         if shift is not None:
             mad = _overlap_mad(prev_gray, gray, shift)
             if mad is not None and mad <= MAX_MAD:
                 overlap = h - shift
+                last_shift = shift
 
         # 2) fallback: absolute match against the canvas tail.
         if overlap == 0:
