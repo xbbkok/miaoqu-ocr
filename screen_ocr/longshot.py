@@ -48,10 +48,11 @@ TAIL_MIN_ROWS = 1200  # greyscale canvas history kept for matching
 STRIPES = (0.12, 0.45, 0.78)  # template stripe centres, fraction of height
 REL_SCORE_MIN = 0.4  # TM_CCOEFF_NORMED below this rejects a relative shift
 SCORE_CAP = 30.0  # per-pixel difference is clipped here before averaging
-STATIC_MAD = 1.5  # rows at the same position this similar across two frames
+STATIC_MAD = 3.0  # rows at the same position this similar across two frames
 STATIC_MIN_ROWS = 10  # shortest fixed-UI band worth cutting out
 STATIC_GAP = 4  # tolerate a few changed rows inside one fixed band
 STATIC_MAX_SHARE = 0.45  # never cut more than this share of the frame
+STREAM_GUARD = 0.12  # bottom share of a frame that may still be streaming
 
 
 def _gray(rgb: np.ndarray) -> np.ndarray:
@@ -181,24 +182,32 @@ def _clipped_score(
     shift: int,
     weights: np.ndarray | None = None,
 ) -> float | None:
-    """Weighted mean |diff| over the whole overlap, each pixel clipped.
+    """Weighted mean |diff| over the overlap, each pixel clipped.
 
     Clipping keeps an animated patch from dominating.  Averaging over all rows
     (instead of the median) makes content that is *unique* to one position
     decisive, so periodically repeated rows cannot tie at every line-pitch
     offset.  Weights emphasise rows with real edges, so blank stretches cannot
     win by matching nothing.
+
+    The bottom ``STREAM_GUARD`` share of ``cur`` is never compared: chats and
+    AI answers keep rewriting their newest lines while streaming, and a
+    comparison that includes them would push the score towards a wrong shift.
     """
-    overlap = prev.shape[0] - shift
+    h = cur.shape[0]
+    guard = int(h * STREAM_GUARD)
+    limit = h - guard
+    overlap = min(prev.shape[0] - shift, limit)
     if overlap < MIN_OVERLAP:
         return None
     diff = np.abs(
-        prev[shift:].astype(np.int16) - cur[:overlap].astype(np.int16)
+        prev[shift : shift + overlap].astype(np.int16)
+        - cur[:overlap].astype(np.int16)
     )
     diff = np.minimum(diff, SCORE_CAP)
     if weights is None:
         return float(diff.mean())
-    w = weights[shift:].astype(np.float64)
+    w = weights[shift : shift + overlap].astype(np.float64)
     total = float(w.sum())
     if total <= 0:
         return float(diff.mean())
@@ -579,6 +588,7 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     tail_top = 0
     prev_gray: np.ndarray | None = None
     last_shift: int | None = None
+    skipped = 0
 
     for rgb, gray in zip(rgb_frames, grays):
         h = rgb.shape[0]
@@ -623,6 +633,16 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
                 if overlap < MIN_OVERLAP:
                     overlap = 0
 
+        # Never append a whole frame: if the two frames cannot be aligned the
+        # page moved backwards (auto-scroll, streaming re-layout) or changed too
+        # much, and appending would duplicate a big block in the long image.
+        # Skipping the frame merely leaves a gap, and the next frame can still
+        # align against this one.
+        if overlap < MIN_OVERLAP:
+            skipped += 1
+            prev_gray = gray
+            continue
+
         new_rows = rgb[overlap:]
         if new_rows.shape[0] == 0:
             prev_gray = gray
@@ -632,24 +652,9 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
             break
         n = min(new_rows.shape[0], room)
 
-        # The frame starts at canvas_h - overlap; its rows [0, overlap) cover
-        # content the canvas already has, and rows [overlap, h) are new.
-        # Crossfade the overlap zone so small alignment errors leave no seam.
-        if overlap > canvas_h:
-            overlap = canvas_h
-        start = canvas_h - overlap
-        if overlap > 0:
-            zone = min(overlap, start)
-            if zone > 0:
-                weights = (np.arange(zone, dtype=np.float64) + 1.0) / (zone + 1.0)
-                old = canvas[start : start + zone].astype(np.float64)
-                fresh = rgb[:zone].astype(np.float64)
-                canvas[start : start + zone] = np.round(
-                    old * (1.0 - weights[:, None, None])
-                    + fresh * weights[:, None, None]
-                ).astype(np.uint8)
-        canvas[start + overlap : start + overlap + n] = new_rows[:n]
-        canvas_h = start + overlap + n
+        canvas[canvas_h : canvas_h + n] = new_rows[:n]
+        canvas_h += n
+
         tail = _append_tail(
             tail, gray[overlap : overlap + n], max(TAIL_MIN_ROWS, 3 * h)
         )
@@ -658,6 +663,12 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
         if canvas_h >= max_height:
             break
 
+    log.info(
+        "longshot stitched frames=%s skipped=%s height=%s",
+        len(rgb_frames),
+        skipped,
+        canvas_h,
+    )
     if canvas_h <= 0:
         return Image.new("RGB", (width, 0))
     return Image.fromarray(np.ascontiguousarray(canvas[:canvas_h]))

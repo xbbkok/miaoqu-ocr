@@ -1,5 +1,23 @@
 # 更新日志 / Changelog
 
+## v1.2.6 — 2026-12-04
+
+### 中文
+
+- 修复长图里**整段对话/内容被复制一遍**的问题：以前两帧对不上时会整帧追加，现在改为跳过该帧；对不上通常发生在页面自己滚动（聊天/AI 流式输出自动滚到底部）或用户快速滚动时。
+- 拼接只比对画面上部 88%，避开聊天/AI 回答正在流式改写的底部，避免底部的实时变化把对齐带偏。
+- 去掉整个重叠区的渐变融合，改为直接接缝，避免把重复内容"糊"得看不出来，也消除重影。
+- 固定区域识别放宽判定并降低投票门槛，应用标题栏、吸顶标签、输入栏更容易被剔除。
+- 日志新增每帧拼接的 `frames/skipped/height`，便于定位问题。
+
+### English
+
+- Fixed whole blocks of chat/text being duplicated in long images: a frame that cannot be aligned is now skipped instead of being appended whole. Misalignment happens when the page scrolls itself (chats/AI answers auto-follow the bottom) or during fast flicks.
+- Alignment only compares the top 88% of each frame, so live-updating streaming text at the bottom cannot bias the match.
+- Removed the blanket overlap crossfade: a hard seam avoids hiding duplicated content behind a blur and removes ghosting.
+- Fixed-UI detection is more tolerant and has a lower vote threshold, so title bars, sticky labels and input bars are removed more reliably.
+- The log now records `frames/skipped/height` per stitch for easier diagnosis.
+
 ## v1.2.5 — 2026-12-02
 
 ### 中文

@@ -3,7 +3,7 @@ ManifestDPIAware true
 
 !define APP_NAME "秒取 OCR (MiaoQu OCR)"
 !define APP_EXE "MiaoQuOCR.exe"
-!define APP_VERSION "1.2.5"
+!define APP_VERSION "1.2.6"
 !define APP_PUBLISHER "xbbkok"
 !define APP_URL "https://github.com/xbbkok/miaoqu-ocr"
 !define APP_ID "MiaoQuOCR"
@@ -43,18 +43,18 @@ ShowUninstDetails show
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-VIProductVersion "1.2.5.0"
+VIProductVersion "1.2.6.0"
 VIAddVersionKey /LANG=2052 "ProductName" "秒取 OCR"
 VIAddVersionKey /LANG=2052 "CompanyName" "xbbkok"
 VIAddVersionKey /LANG=2052 "FileDescription" "秒取 OCR 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.2.5"
-VIAddVersionKey /LANG=2052 "ProductVersion" "1.2.5"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.2.6"
+VIAddVersionKey /LANG=2052 "ProductVersion" "1.2.6"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Apache-2.0; OCR model weights OpenRAIL-M"
 VIAddVersionKey /LANG=1033 "ProductName" "MiaoQu OCR"
 VIAddVersionKey /LANG=1033 "CompanyName" "xbbkok"
 VIAddVersionKey /LANG=1033 "FileDescription" "MiaoQu OCR installer"
-VIAddVersionKey /LANG=1033 "FileVersion" "1.2.5"
-VIAddVersionKey /LANG=1033 "ProductVersion" "1.2.5"
+VIAddVersionKey /LANG=1033 "FileVersion" "1.2.6"
+VIAddVersionKey /LANG=1033 "ProductVersion" "1.2.6"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "Apache-2.0; OCR model weights OpenRAIL-M"
 
 Function .onInit
