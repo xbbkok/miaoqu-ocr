@@ -8,20 +8,24 @@ Algorithm
 ---------
 Consecutive frames share the most content, so each new frame is first aligned
 *relative to the previous frame*.  Candidate shifts come from a coarse
-exhaustive scan, phase correlation and template stripes; every candidate is
-then scored over the whole overlap with a clipped mean difference.  Averaging
-(not taking the median) plus clipping is what keeps periodically repeated
-content — text lines, list rows, chat bubbles — aligned at the true offset
-instead of one line pitch off; clipping stops a small animated patch from
-dominating.  When relative alignment fails the absolute match against the
-canvas tail is used as a fallback.
+exhaustive scan, phase correlation and template stripes.  Every candidate is
+scored only over rows that carry ink: blank rows are dropped from the average,
+otherwise a white page with sparse text (a README, a file list) lets an
+off-by-one-row shift win because most rows match nothing either way.  Per-pixel
+differences are clipped so a small animated patch cannot dominate.
+
+Frames rendered at fractional display scales (125 %, 150 %) move by
+non-integer pixel amounts, so the "best" integer shift can be one row too
+large.  A seam is therefore checked for a repeated band: rows at the top of
+the appended block that merely copy rows already on the canvas are dropped
+again.  A shift whose overlap carries too little ink to verify is rejected —
+never appended — and the next frame can still align against the canvas.
 
 Fixed UI that never scrolls (an app title bar, a sticky date pill, a chat
 input bar) would otherwise be stamped once per captured frame and repeat
 through the long image.  Rows that stay identical at the same position across
 most frame pairs are therefore detected up front and cut out of every frame.
 
-The overlap zone is crossfaded so small errors do not leave a visible seam.
 Blank frames and frames nearly identical to the previous one are dropped; the
 output is capped at ``max_height``.
 """
@@ -39,7 +43,7 @@ log = logging.getLogger("miaoqu_ocr.longshot")
 
 MATCH_WIDTH = 360  # width used for the coarse template match
 MIN_OVERLAP = 16  # overlap (rows) below this is not trusted
-MAX_MAD = 3.0  # median per-row |diff| (0..255) accepted as a match
+MAX_MAD = 6.0  # mean |diff| over inked rows (0..255) accepted as a match
 BLANK_STD = 2.0  # greyscale std below this counts as a blank frame
 DUP_MAD = 1.0  # frames this similar to the previous one are dropped
 HEADER_MAD = 2.0  # leading rows this similar to the previous frame are sticky
@@ -47,7 +51,12 @@ HEADER_MAX = 0.25  # never treat more than this fraction as a sticky header
 TAIL_MIN_ROWS = 1200  # greyscale canvas history kept for matching
 STRIPES = (0.12, 0.45, 0.78)  # template stripe centres, fraction of height
 REL_SCORE_MIN = 0.4  # TM_CCOEFF_NORMED below this rejects a relative shift
-SCORE_CAP = 30.0  # per-pixel difference is clipped here before averaging
+SCORE_CAP = 24.0  # per-pixel difference is clipped here before averaging
+SCORE_KEEP = 0.6  # shortest overlap prefix considered when a tail changed
+PREP_X = 4  # horizontal area-downscale used by the alignment scorer
+INK_MIN = 2.5  # rows whose greyscale std is below this count as blank
+INK_MIN_ROWS = 6  # an overlap with fewer inked rows proves nothing
+SEAM_DUP_MAX = 72  # longest repeated band looked for at a seam
 STATIC_MAD = 3.0  # rows at the same position this similar across two frames
 STATIC_MIN_ROWS = 10  # shortest fixed-UI band worth cutting out
 STATIC_GAP = 4  # tolerate a few changed rows inside one fixed band
@@ -108,43 +117,116 @@ def _append_tail(tail: np.ndarray, rows: np.ndarray, cap: int) -> np.ndarray:
     return out[-cap:]
 
 
-def _row_mad(
-    frame_gray: np.ndarray,
-    tail: np.ndarray,
-    tail_top: int,
-    offset: int,
-    canvas_h: int,
-) -> float | None:
-    """Median per-row |diff| between the frame and the canvas at ``offset``.
-
-    A small value means the overlap is real; the median ignores a few rows of
-    sticky header that do not scroll.
-    """
-    overlap = min(canvas_h - offset, frame_gray.shape[0])
-    if overlap < MIN_OVERLAP:
-        return None
-    start = offset - tail_top
-    if start < 0 or start + overlap > tail.shape[0]:
-        return None
+def _prep(gray: np.ndarray) -> np.ndarray:
+    """Area-downscaled copy for matching: keeps glyph mass, drops noise."""
     import cv2
 
-    step = max(1, frame_gray.shape[1] // 400)
-    a = frame_gray[:overlap, ::step]
-    b = tail[start : start + overlap, ::step]
-    diff = cv2.absdiff(a, b)
-    return float(np.median(diff.mean(axis=1, dtype=np.float32)))
+    h, w = gray.shape
+    tw = w // PREP_X
+    if tw < 32:
+        return gray.astype(np.float32)
+    return cv2.resize(gray, (tw, h), interpolation=cv2.INTER_AREA).astype(
+        np.float32
+    )
 
 
-def _overlap_mad(prev: np.ndarray, cur: np.ndarray, shift: int) -> float | None:
-    """Median per-row |diff| assuming ``cur`` is ``prev`` shifted up ``shift``."""
-    overlap = prev.shape[0] - shift
-    if overlap < MIN_OVERLAP:
+def _half(prepped: np.ndarray) -> np.ndarray:
+    """Half-resolution copy used for the exhaustive coarse scan."""
+    import cv2
+
+    h, w = prepped.shape
+    return cv2.resize(
+        prepped, (max(16, w // 2), max(1, h // 2)), interpolation=cv2.INTER_AREA
+    )
+
+
+def _match_cost(
+    prev: np.ndarray,
+    cur: np.ndarray,
+    shift: int,
+    cap: float = SCORE_CAP,
+) -> float | None:
+    """Mean |diff| over the inked rows of the overlap, minus a changed tail.
+
+    Rows are compared over the whole overlap, but only rows that carry ink are
+    scored: with sparse text most rows are white, and counting them lets a
+    wrong shift (one table row, one list item) tie with the right one.
+
+    A capture may differ from the previous one in its newest rows — a streaming
+    answer being rewritten at the bottom — and those rows sit at the end of the
+    overlap.  The score is therefore the best mean over a prefix of the
+    overlap: a changed tail is cut off, an interior change still counts.  A
+    plain mean would also let a small shift win just by diluting such rows over
+    more paper.  ``cap`` stops one changed row from dominating, and an overlap
+    with too little ink to judge is rejected instead of being "verified" by
+    white-on-white.
+    """
+    h = cur.shape[0]
+    limit = h - int(h * STREAM_GUARD)
+    n = min(prev.shape[0] - shift, limit)
+    if shift < 0 or n < MIN_OVERLAP:
         return None
-    step = max(1, prev.shape[1] // 400)
-    a = prev[shift:, ::step].astype(np.int16)
-    b = cur[:overlap, ::step].astype(np.int16)
-    diff = np.abs(a - b)
-    return float(np.median(diff.mean(axis=1, dtype=np.float32)))
+    a = prev[shift : shift + n]
+    b = cur[:n]
+    row_diff = np.minimum(np.abs(a - b).mean(axis=1), cap)
+    ink = np.maximum(a.std(axis=1), b.std(axis=1))
+    mask = ink > INK_MIN
+    need = max(INK_MIN_ROWS, n // 32)
+    if int(mask.sum()) < need:
+        return None
+    sums = np.concatenate(([0.0], np.cumsum(np.where(mask, row_diff, 0.0))))
+    counts = np.concatenate(([0], np.cumsum(mask)))
+    lo = max(MIN_OVERLAP, int(n * SCORE_KEEP))
+    best: float | None = None
+    for end in range(int(lo), n + 1, 4):
+        cnt = int(counts[end])
+        if cnt < need:
+            continue
+        score = float(sums[end]) / cnt
+        if best is None or score < best:
+            best = score
+    return best
+
+
+def _seam_duplicate_rows(
+    above: np.ndarray, below: np.ndarray, max_dup: int = SEAM_DUP_MAX
+) -> int:
+    """Length of the repeated band at a seam.
+
+    A shift one row too large appends rows that are already on the canvas; on
+    text that shows up as smeared, double-drawn letters.  Returns the longest
+    run ``d`` with ``above[-d:] == below[:d]`` that carries real content, so the
+    caller can drop those rows.  Blank runs are not trimmed (they are invisible
+    and may be genuine page whitespace).
+    """
+    limit = min(max_dup, above.shape[0], below.shape[0])
+    if limit < 1:
+        return 0
+    total = 0.0
+    inked = 0
+    variation = 0.0
+    best = 0
+    for d in range(1, limit + 1):
+        a = above[-d]
+        b = below[d - 1]
+        total += float(np.abs(a.astype(np.int16) - b.astype(np.int16)).mean())
+        if d > 1:
+            variation += float(
+                np.abs(above[-d].astype(np.int16) - above[-d + 1].astype(np.int16)).mean()
+            )
+        if float(a.std()) > INK_MIN or float(b.std()) > INK_MIN:
+            inked += 1
+        # A repeat matches row for row; genuine continuation rows differ by
+        # 10-40 levels on text.  Requiring some ink keeps blank runs, which
+        # cannot be judged, from being trimmed.  Longer runs must also carry
+        # row-to-row detail: a page can legitimately show uniform rows (a solid
+        # band, a striped list), and those must not be cut away.
+        if total / d > 2.5 or inked / d < 0.2:
+            continue
+        if d > 3 and variation / (d - 1) < 1.5:
+            continue
+        best = d
+    return best
 
 
 def _phase_shift(prev: np.ndarray, cur: np.ndarray) -> int | None:
@@ -176,54 +258,6 @@ def _phase_shift(prev: np.ndarray, cur: np.ndarray) -> int | None:
     return int(round(-dy / scale_y))
 
 
-def _clipped_score(
-    prev: np.ndarray,
-    cur: np.ndarray,
-    shift: int,
-    weights: np.ndarray | None = None,
-) -> float | None:
-    """Weighted mean |diff| over the overlap, each pixel clipped.
-
-    Clipping keeps an animated patch from dominating.  Averaging over all rows
-    (instead of the median) makes content that is *unique* to one position
-    decisive, so periodically repeated rows cannot tie at every line-pitch
-    offset.  Weights emphasise rows with real edges, so blank stretches cannot
-    win by matching nothing.
-
-    The bottom ``STREAM_GUARD`` share of ``cur`` is never compared: chats and
-    AI answers keep rewriting their newest lines while streaming, and a
-    comparison that includes them would push the score towards a wrong shift.
-    """
-    h = cur.shape[0]
-    guard = int(h * STREAM_GUARD)
-    limit = h - guard
-    overlap = min(prev.shape[0] - shift, limit)
-    if overlap < MIN_OVERLAP:
-        return None
-    diff = np.abs(
-        prev[shift : shift + overlap].astype(np.int16)
-        - cur[:overlap].astype(np.int16)
-    )
-    diff = np.minimum(diff, SCORE_CAP)
-    if weights is None:
-        return float(diff.mean())
-    w = weights[shift : shift + overlap].astype(np.float64)
-    total = float(w.sum())
-    if total <= 0:
-        return float(diff.mean())
-    return float((diff.mean(axis=1) * w).sum() / total)
-
-
-def _row_weights(gray: np.ndarray) -> np.ndarray:
-    """Per-row weight: blank rows ~1, rows with text/edges much higher."""
-    if gray.shape[1] < 2:
-        return np.ones(gray.shape[0], dtype=np.float64)
-    step = max(1, gray.shape[1] // 120)
-    sample = gray[:, ::step].astype(np.int16)
-    edge = np.abs(np.diff(sample, axis=1)).mean(axis=1)
-    return 1.0 + 3.0 * edge
-
-
 def _same_position_bands(prev: np.ndarray, cur: np.ndarray) -> list[tuple[int, int]]:
     """Row bands that are identical at the same y in two consecutive frames.
 
@@ -253,13 +287,13 @@ def _same_position_bands(prev: np.ndarray, cur: np.ndarray) -> list[tuple[int, i
         gap += 1
         if gap > STATIC_GAP:
             end = y - gap + 1
-            if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.7:
+            if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.92:
                 bands.append((start, end))
             start = None
             gap = 0
     if start is not None:
         end = h
-        if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.7:
+        if end - start >= STATIC_MIN_ROWS and same[start:end].mean() >= 0.92:
             bands.append((start, end))
     return bands
 
@@ -283,7 +317,6 @@ def _detect_static_bands(grays: list[np.ndarray]) -> list[tuple[int, int]]:
         return []
     need = 1 if pairs == 1 else max(2, (pairs + 1) // 2)
     keep = votes >= need
-    # Bridge tiny gaps between voted bands.
     bands: list[tuple[int, int]] = []
     start: int | None = None
     gap = 0
@@ -302,13 +335,15 @@ def _detect_static_bands(grays: list[np.ndarray]) -> list[tuple[int, int]]:
             gap = 0
     if start is not None:
         bands.append((start, h))
-    # Drop blank bands: removing invisible gaps only shortens the page.
-    result: list[tuple[int, int]] = []
-    for s, e in bands:
-        seg = grays[0][s:e]
-        if float(seg.std()) < 2.0 and float(seg.mean()) > 250.0:
-            continue
-        result.append((s, e))
+    # Blank rows match at any scroll position, so a voted run that is mostly
+    # whitespace is just page rhythm, not fixed UI.  A toolbar, a sticky header
+    # or an input bar always carries visible content.
+    ink = grays[0].std(axis=1) > 3.0
+    result = [
+        (s, e)
+        for s, e in bands
+        if e - s >= STATIC_MIN_ROWS and float(ink[s:e].mean()) >= 0.25
+    ]
     total = sum(e - s for s, e in result)
     if total > int(h * STATIC_MAX_SHARE):
         return []
@@ -331,31 +366,28 @@ def _shift_candidates(prev: np.ndarray, cur: np.ndarray, header: int) -> set[int
     if d0 is not None and lo < d0 < hi:
         candidates.add(int(d0))
 
-    # Exhaustive scan at one-row resolution on a narrow copy.  The optimum is
-    # only a pixel or two wide, so a coarser grid would miss it entirely on
-    # pages whose layout repeats with a period that is not a multiple of the
-    # grid step.
-    colstep = max(1, w // 32)
-    ps = prev[:, ::colstep]
-    cs = cur[:, ::colstep]
-    weights = _row_weights(ps)
+    # Exhaustive scan on a half-height copy: pages repeat with row pitches that
+    # are not multiples of a coarse grid, so every two-row step is tried and
+    # the best clusters are refined at full height afterwards.
+    ps = _half(_prep(prev))
+    cs = _half(_prep(cur))
     scores: list[tuple[float, int]] = []
-    for d in range(lo, hi + 1):
-        score = _clipped_score(ps, cs, d, weights)
+    for d2 in range(1, hi // 2 + 1):
+        score = _match_cost(ps, cs, d2)
         if score is not None:
-            scores.append((score, d))
+            scores.append((score, d2 * 2))
     if scores:
         best = min(s for s, _ in scores)
         clusters: list[int] = []
         for score, d in sorted(scores):
-            if score > best * 1.5 + 0.05:
+            if score > best + 4.0:
                 break
             if all(abs(d - other) > 6 for other in clusters):
                 clusters.append(d)
             if len(clusters) >= 8:
                 break
         for d in clusters:
-            for off in range(-6, 7):
+            for off in range(-3, 4):
                 cand = d + off
                 if lo <= cand <= hi:
                     candidates.add(cand)
@@ -398,17 +430,16 @@ def _relative_shift(
 ) -> int | None:
     """Vertical shift between consecutive frames (positive = content moved up).
 
-    Candidates come from an exhaustive coarse scan, refined minima, phase
-    correlation and template stripes; each is scored over the whole overlap
-    with a weighted clipped difference, so periodically repeated rows (text
-    lines, list items, chat bubbles) align at the true offset rather than one
-    line pitch away.
+    Candidates come from a coarse exhaustive scan, phase correlation and
+    template stripes; each is scored at full height over the rows that carry
+    ink, so periodically repeated rows (table rows, list items, chat bubbles)
+    align at the true offset rather than one row pitch away, and blank stretches
+    cannot win by matching nothing.
 
-    Periodically identical content can still leave several perfect candidates.
-    That ambiguity is genuine, so the recent scroll step (``prior``) decides:
-    captures are a few hundred milliseconds apart and wheel scrolling changes
-    speed slowly.  Without a prior the smaller shift wins, which verifies a
-    larger overlap.
+    Frames captured on a fractional display scale move by non-integer amounts,
+    which leaves two neighbouring shifts nearly tied.  The larger one is
+    preferred: it duplicates a row, and the duplicate is trimmed at the seam,
+    while the smaller one would silently drop a row.
     """
     h, w = prev.shape
     if h < 48 or prev.shape != cur.shape:
@@ -417,24 +448,36 @@ def _relative_shift(
     if not candidates:
         return None
 
-    step = max(1, w // 160)
-    ps = prev[:, ::step]
-    cs = cur[:, ::step]
-    weights = _row_weights(ps)
+    ps = _prep(prev)
+    cs = _prep(cur)
     scored: list[tuple[float, int]] = []
     for d in sorted(candidates):
-        score = _clipped_score(ps, cs, d, weights)
+        score = _match_cost(ps, cs, d)
         if score is not None:
             scored.append((score, d))
     if not scored:
         return None
-    best = min(score for score, _ in scored)
-    tied = [d for score, d in scored if score <= best + 0.02]
-    if len(tied) == 1:
-        return tied[0]
-    if prior is not None:
-        return min(tied, key=lambda d: (abs(d - prior), d))
-    return min(tied)
+    scored.sort()
+    best_cost, best_d = scored[0]
+    # Identical repeated rows (a document of same-looking lines, a uniform
+    # list) make shifts several pitches apart score the same.  The recent
+    # scroll step tells them apart once there is one: captures are a few
+    # hundred milliseconds apart and the wheel speed changes slowly.  For the
+    # first pair the smallest shift wins, because it verifies the most content.
+    tied = [d for cost, d in scored if cost <= best_cost + 0.05]
+    if len(tied) > 1:
+        if prior is None:
+            best_d = min(tied)
+        else:
+            best_d = min(tied, key=lambda d: (abs(d - prior), d))
+    near = [
+        d
+        for cost, d in scored
+        if abs(d - best_d) <= 2 and cost <= best_cost + 0.10
+    ]
+    if near:
+        best_d = max(near)
+    return best_d
 
 
 def _match_offset(
@@ -516,11 +559,13 @@ def _match_offset(
             bases.append(base)
 
     radius = int(np.ceil(1.0 / min(sy, ry))) + 2
+    frame_p = _prep(frame_gray)
+    region_p = _prep(region)
     best_off = -1
     best_score = float("inf")
     for base in bases:
         for off in range(max(off_min, base - radius), min(off_max, base + radius) + 1):
-            score = _row_mad(frame_gray, tail, tail_top, off, canvas_h)
+            score = _match_cost(region_p, frame_p, off - region_top)
             if score is None:
                 continue
             if score < best_score - 0.01 or (
@@ -542,8 +587,9 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     An empty ``frames`` list raises ``ValueError``; a single frame is returned
     as RGB (cropped to ``max_height``).  Blank frames and frames nearly
     identical to the previous one are dropped.  Each frame is aligned first
-    relative to the previous frame (validated by the overlap difference), then
-    against the canvas tail; only when both fail is it appended whole.
+    relative to the previous frame, then against the canvas tail; a frame that
+    cannot be verified against enough inked rows is skipped instead of being
+    appended whole, and rows repeated at a seam are trimmed.
     """
     if not frames:
         raise ValueError("stitch_frames() requires at least one frame")
@@ -590,7 +636,7 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     last_shift: int | None = None
     skipped = 0
 
-    for rgb, gray in zip(rgb_frames, grays):
+    for frame_index, (rgb, gray) in enumerate(zip(rgb_frames, grays)):
         h = rgb.shape[0]
         if h == 0:
             continue
@@ -615,12 +661,21 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
         # the most content, so this shift is the most trustworthy.  The shift
         # is the scroll distance: overlap = frame height - shift.
         overlap = 0
+        seam_cost: float | None = None
         shift = _relative_shift(prev_gray, gray, header, last_shift)
         if shift is not None:
-            mad = _overlap_mad(prev_gray, gray, shift)
+            mad = _match_cost(_prep(prev_gray), _prep(gray), shift)
             if mad is not None and mad <= MAX_MAD:
                 overlap = h - shift
+                seam_cost = mad
                 last_shift = shift
+        log.debug(
+            "longshot frame=%s shift=%s cost=%s overlap=%s",
+            frame_index,
+            shift,
+            None if seam_cost is None else round(seam_cost, 2),
+            overlap,
+        )
 
         # 2) fallback: absolute match against the canvas tail.
         if overlap == 0:
@@ -642,6 +697,20 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
             skipped += 1
             prev_gray = gray
             continue
+
+        # Fractional display scales make the integer shift land one row late;
+        # the rows repeated from the canvas bottom are then trimmed again.  A
+        # pixel-exact match cannot be off, and trimming would eat identical
+        # neighbouring rows (bubble edges, solid bands) instead.
+        if seam_cost is not None and seam_cost > 0.8:
+            above_n = min(SEAM_DUP_MAX, canvas_h, tail.shape[0])
+            dup = _seam_duplicate_rows(
+                tail[tail.shape[0] - above_n :],
+                gray[overlap : overlap + min(SEAM_DUP_MAX, h - overlap)],
+            )
+            if dup:
+                overlap += dup
+                log.debug("longshot seam trimmed duplicate rows=%s", dup)
 
         new_rows = rgb[overlap:]
         if new_rows.shape[0] == 0:

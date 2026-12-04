@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## v1.2.7 — 2026-12-04
+
+### 中文
+
+- 修复长图里**文字重影、整行表格重复、末尾内容错位**的问题：
+  - 对齐打分只统计**有内容的行**（白底页面上的空白行不再稀释分数），表格行、列表行不再错开一整行；
+  - 亚像素滚动（125% / 150% 缩放）导致接缝多贴一行时，自动识别并**裁掉重复行**，文字不再"双描"；
+  - 重叠区几乎没有内容（大片空白）时不再强行"对齐"，宁可跳过该帧，避免把内容贴到错误位置；
+  - 固定顶栏/输入栏识别更严格，只剔除真正密集的固定区域，不会再误删正文。
+- 新增基于真实网页（README、文件列表、表格、代码块、亚像素滚动）的拼接测试。
+
+### English
+
+- Fixed **ghosted text, duplicated table rows and misplaced content at the end** of long images:
+  - Alignment now scores only rows that carry ink, so blank areas of a white page no longer dilute the score and table/list rows cannot slip by one row;
+  - When fractional scrolling (125 % / 150 % scaling) makes a seam repeat one row, the repeated band is detected and trimmed instead of double-drawing text;
+  - An overlap with next to no content is no longer "verified" — the frame is skipped rather than pasted at a wrong offset;
+  - Fixed-UI removal is stricter about dense bars, so body content is not cut by mistake.
+- Added a regression test based on a real web page (README, file list, table, code block, fractional scrolling).
+
 ## v1.2.6 — 2026-12-04
 
 ### 中文
