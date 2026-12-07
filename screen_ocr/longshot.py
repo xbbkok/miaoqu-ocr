@@ -21,6 +21,12 @@ the appended block that merely copy rows already on the canvas are dropped
 again.  A shift whose overlap carries too little ink to verify is rejected —
 never appended — and the next frame can still align against the canvas.
 
+Wheel notches captured with each frame are used as a hint, never as a ruler:
+the pixels per notch depend on the app, the zoom and the smooth-scroll
+animation, so the distance is still measured from the images.  Once a few
+frames are aligned, the measured pixels per notch predict the next shift and
+disambiguate repetitive content that matches equally well one row pitch away.
+
 Fixed UI that never scrolls (an app title bar, a sticky date pill, a chat
 input bar) would otherwise be stamped once per captured frame and repeat
 through the long image.  Rows that stay identical at the same position across
@@ -427,6 +433,7 @@ def _relative_shift(
     cur: np.ndarray,
     header: int = 0,
     prior: int | None = None,
+    predicted: int | None = None,
 ) -> int | None:
     """Vertical shift between consecutive frames (positive = content moved up).
 
@@ -440,11 +447,22 @@ def _relative_shift(
     which leaves two neighbouring shifts nearly tied.  The larger one is
     preferred: it duplicates a row, and the duplicate is trimmed at the seam,
     while the smaller one would silently drop a row.
+
+    When several shifts really do match equally well (identical repeated rows)
+    the expected shift from the wheel notches (``predicted``) decides first;
+    without one the recent step (``prior``) is used, and on the very first pair
+    the smallest shift wins because it verifies the most content.
     """
     h, w = prev.shape
     if h < 48 or prev.shape != cur.shape:
         return None
     candidates = _shift_candidates(prev, cur, header)
+    # The coarse scan keeps its best clusters; on uniform content those can
+    # all sit at small shifts.  Make sure the wheel prediction itself is tried.
+    if predicted is not None and predicted > 0:
+        top = h - max(MIN_OVERLAP, int(h * 0.12))
+        for d in range(max(1, predicted - 6), min(top, predicted + 6) + 1):
+            candidates.add(d)
     if not candidates:
         return None
 
@@ -460,16 +478,19 @@ def _relative_shift(
     scored.sort()
     best_cost, best_d = scored[0]
     # Identical repeated rows (a document of same-looking lines, a uniform
-    # list) make shifts several pitches apart score the same.  The recent
-    # scroll step tells them apart once there is one: captures are a few
-    # hundred milliseconds apart and the wheel speed changes slowly.  For the
-    # first pair the smallest shift wins, because it verifies the most content.
+    # list) make shifts several pitches apart score the same.
     tied = [d for cost, d in scored if cost <= best_cost + 0.05]
     if len(tied) > 1:
-        if prior is None:
-            best_d = min(tied)
-        else:
+        near_pred: list[int] = []
+        if predicted is not None:
+            window = max(24.0, predicted * 0.35)
+            near_pred = [d for d in tied if abs(d - predicted) <= window]
+        if near_pred:
+            best_d = min(near_pred, key=lambda d: (abs(d - predicted), d))
+        elif prior is not None:
             best_d = min(tied, key=lambda d: (abs(d - prior), d))
+        else:
+            best_d = min(tied)
     near = [
         d
         for cost, d in scored
@@ -577,12 +598,23 @@ def _match_offset(
     return best_off
 
 
-def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.Image:
+def stitch_frames(
+    frames: list[Image.Image],
+    max_height: int = 30000,
+    steps: list[float] | None = None,
+) -> Image.Image:
     """Stitch top-to-bottom scrolling frames into one tall RGB image.
 
     All frames must share the same width and be ordered from top to bottom with
     some vertical overlap (a downward scroll).  Returns an RGB ``Image`` whose
     height is at most ``max_height``.
+
+    ``steps`` optionally gives the wheel notches that happened before each
+    frame (in frame order).  Wheel notches alone cannot say how many pixels the
+    page moved — that depends on the app, the zoom and smooth-scroll animation
+    — but once a few frames have been aligned, the pixel distance per notch is
+    known.  The expected shift is then used to break ties between shifts that
+    match equally well on repetitive content.
 
     An empty ``frames`` list raises ``ValueError``; a single frame is returned
     as RGB (cropped to ``max_height``).  Blank frames and frames nearly
@@ -602,14 +634,21 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     if max_height <= 0:
         raise ValueError("max_height must be positive")
 
+    if steps is None or len(steps) != len(frames):
+        notches_in: list[float] = [0.0] * len(frames)
+    else:
+        notches_in = [max(0.0, float(value)) for value in steps]
+
     rgb_frames: list[np.ndarray] = []
     grays: list[np.ndarray] = []
-    for frame in frames:
+    notches_list: list[float] = []
+    for frame, notches in zip(frames, notches_in):
         rgb = np.array(frame.convert("RGB"), dtype=np.uint8)
         if rgb.shape[0] == 0:
             continue
         rgb_frames.append(rgb)
         grays.append(_gray(rgb))
+        notches_list.append(notches)
     if not rgb_frames:
         return Image.new("RGB", (width, 0))
 
@@ -635,8 +674,13 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
     prev_gray: np.ndarray | None = None
     last_shift: int | None = None
     skipped = 0
+    px_ratios: list[float] = []
+    px_per_notch: float | None = None
+    carry_notches = 0.0
 
-    for frame_index, (rgb, gray) in enumerate(zip(rgb_frames, grays)):
+    for frame_index, (rgb, gray, frame_notches) in enumerate(
+        zip(rgb_frames, grays, notches_list)
+    ):
         h = rgb.shape[0]
         if h == 0:
             continue
@@ -652,29 +696,47 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
                 break
             continue
 
+        notches = frame_notches + carry_notches
+        carry_notches = 0.0
         if _near_dup(prev_gray, gray) or _is_blank(gray):
+            carry_notches = notches  # notches still belong to the next frame
             continue
 
         header = _header_rows(prev_gray, gray)
+        predicted = None
+        if px_per_notch is not None and notches > 0:
+            predicted = int(round(px_per_notch * notches))
 
         # 1) align relative to the previous frame; consecutive frames share
         # the most content, so this shift is the most trustworthy.  The shift
         # is the scroll distance: overlap = frame height - shift.
         overlap = 0
         seam_cost: float | None = None
-        shift = _relative_shift(prev_gray, gray, header, last_shift)
+        shift = _relative_shift(prev_gray, gray, header, last_shift, predicted)
         if shift is not None:
             mad = _match_cost(_prep(prev_gray), _prep(gray), shift)
             if mad is not None and mad <= MAX_MAD:
                 overlap = h - shift
                 seam_cost = mad
                 last_shift = shift
+                if notches > 0 and shift >= 10:
+                    ratio = shift / notches
+                    if 5.0 <= ratio <= 800.0:
+                        px_ratios = (px_ratios + [ratio])[-8:]
+                        # Captures taken while the scroll is still animating
+                        # under-report the distance, so the high quantile is a
+                        # better estimate than the median.
+                        px_per_notch = float(np.percentile(px_ratios, 75))
         log.debug(
-            "longshot frame=%s shift=%s cost=%s overlap=%s",
+            "longshot frame=%s notches=%.1f predicted=%s shift=%s cost=%s "
+            "overlap=%s px_per_notch=%s",
             frame_index,
+            notches,
+            predicted,
             shift,
             None if seam_cost is None else round(seam_cost, 2),
             overlap,
+            None if px_per_notch is None else round(px_per_notch, 1),
         )
 
         # 2) fallback: absolute match against the canvas tail.
@@ -733,10 +795,11 @@ def stitch_frames(frames: list[Image.Image], max_height: int = 30000) -> Image.I
             break
 
     log.info(
-        "longshot stitched frames=%s skipped=%s height=%s",
+        "longshot stitched frames=%s skipped=%s height=%s px_per_notch=%s",
         len(rgb_frames),
         skipped,
         canvas_h,
+        None if px_per_notch is None else round(px_per_notch, 1),
     )
     if canvas_h <= 0:
         return Image.new("RGB", (width, 0))

@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## v1.2.8 — 2026-12-07
+
+### 中文
+
+- 新增**滚轮先验**：滚动截图时记录每帧之间的滚轮格数，并在线标定“每格实际滚动多少像素”。遇到内容周期性重复（表格、列表、聊天行）导致多个位移得分相同时，用预期位移挑选正确的那一个，减少错开一整行的情况。
+- 滚轮格数只作为提示，不当作标尺：像素距离仍以图像测量为准（平滑滚动、缩放、不同程序每格像素数都不一样），标定值只用于同分候选的取舍。
+- 日志新增 `px_per_notch`（标定结果）和每帧的 `notches/predicted`，便于排查。
+
+### English
+
+- Added a **wheel prior**: while scrolling, the app records how many wheel notches happened between frames and learns the actual pixels per notch online. When repetitive content (tables, lists, chat rows) makes several shifts score the same, the expected shift picks the right one and avoids slipping by a whole row.
+- Notches are only a hint, never a ruler: the pixel distance is still measured from the images (smooth scrolling, zoom and per-app notch size all differ); the learned value is only used to choose between equally good candidates.
+- The log now records `px_per_notch` and per-frame `notches/predicted`.
+
 ## v1.2.7 — 2026-12-04
 
 ### 中文

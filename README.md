@@ -33,10 +33,10 @@ Windows 截图识字与标注工具：双击图标或按快捷键框选屏幕区
 
 | 文件 | 说明 |
 |---|---|
-| `MiaoQuOCR-1.2.7-Setup.exe` | 安装包（推荐），可按用户安装，创建开始菜单/桌面快捷方式，可选开机启动 |
-| `MiaoQuOCR-1.2.7-portable.exe` | 单文件便携版，复制这一个 exe 即可离线运行；每次启动先解压，启动稍慢 |
-| `MiaoQuOCR-1.2.7-win64.zip` | 免安装文件夹版，解压后双击 `MiaoQuOCR.exe`，启动最快 |
-| `MiaoQuOCR-1.2.7-source.zip` | 源码包（不含模型权重） |
+| `MiaoQuOCR-1.2.8-Setup.exe` | 安装包（推荐），可按用户安装，创建开始菜单/桌面快捷方式，可选开机启动 |
+| `MiaoQuOCR-1.2.8-portable.exe` | 单文件便携版，复制这一个 exe 即可离线运行；每次启动先解压，启动稍慢 |
+| `MiaoQuOCR-1.2.8-win64.zip` | 免安装文件夹版，解压后双击 `MiaoQuOCR.exe`，启动最快 |
+| `MiaoQuOCR-1.2.8-source.zip` | 源码包（不含模型权重） |
 | `SHA256SUMS.txt` | 发布文件校验值 |
 
 **系统要求**：Windows 10 / 11 64 位。安装包为当前用户安装，不需要管理员权限；便携版不需要安装。

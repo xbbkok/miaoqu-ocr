@@ -177,11 +177,14 @@ class _WheelLock:
                     owner._wheel_pending = True
                     if owner._long_direction == 0:
                         owner._long_direction = 1 if delta > 0 else -1
+                        owner._long_notches += abs(delta) / 120.0
                         owner._worker.put(
                             ("long_dir", owner._long_direction, None)
                         )
                     elif (delta > 0) != (owner._long_direction > 0):
                         return 1  # swallow the opposite direction
+                    else:
+                        owner._long_notches += abs(delta) / 120.0
         except Exception:
             pass
         return int(
@@ -272,6 +275,8 @@ class CaptureOverlay:
         self._long_active = False
         self._long_stitching = False
         self._long_frames: list[Image.Image] = []
+        self._long_steps: list[float] = []
+        self._long_notches = 0.0
         self._long_last: Image.Image | None = None
         self._long_key_state = {VK_F8: False, VK_F9: False}
         self._long_tick_count = 0
@@ -1547,6 +1552,8 @@ class CaptureOverlay:
         self._hide_hint()
         self._long_active = True
         self._long_frames = []
+        self._long_steps = []
+        self._long_notches = 0.0
         self._long_last = None
         self._long_key_state = {VK_F8: False, VK_F9: False}
         self._long_tick_count = 0
@@ -1741,7 +1748,7 @@ class CaptureOverlay:
         if lock is not None:
             lock.stop()
 
-    def _ordered_stitch_frames(self, frames) -> Image.Image:
+    def _ordered_stitch_frames(self, frames, steps=None) -> Image.Image:
         """Stitch frames in scroll order; upward scrolls are flipped first."""
         from .longshot import stitch_frames
 
@@ -1749,10 +1756,10 @@ class CaptureOverlay:
             frames = [
                 frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM) for frame in frames
             ]
-            return stitch_frames(frames).transpose(
+            return stitch_frames(frames, steps=steps).transpose(
                 Image.Transpose.FLIP_TOP_BOTTOM
             )
-        return stitch_frames(frames)
+        return stitch_frames(frames, steps=steps)
 
     def _schedule_live_preview(self) -> None:
         if not self._long_active or self._long_preview_win is None:
@@ -1772,6 +1779,7 @@ class CaptureOverlay:
             args=(
                 self._long_preview_seq,
                 list(self._long_frames),
+                list(self._long_steps),
                 self._long_preview_thumb_size,
                 self._long_direction,
             ),
@@ -1779,7 +1787,7 @@ class CaptureOverlay:
             name="overlay-live-preview",
         ).start()
 
-    def _live_preview_job(self, seq, frames, size, direction) -> None:
+    def _live_preview_job(self, seq, frames, steps, size, direction) -> None:
         try:
             if direction > 0:
                 frames = [
@@ -1788,13 +1796,13 @@ class CaptureOverlay:
                 ]
                 from .longshot import stitch_frames
 
-                image = stitch_frames(frames).transpose(
+                image = stitch_frames(frames, steps=steps).transpose(
                     Image.Transpose.FLIP_TOP_BOTTOM
                 )
             else:
                 from .longshot import stitch_frames
 
-                image = stitch_frames(frames)
+                image = stitch_frames(frames, steps=steps)
             thumb = image.copy()
             thumb.thumbnail(size, Image.Resampling.LANCZOS)
             self._worker.put(
@@ -1840,7 +1848,12 @@ class CaptureOverlay:
                     if a.shape == b.shape:
                         duplicate = float(np.abs(a - b).mean()) < 0.8
                 if not duplicate:
+                    # Notches since the previous kept frame: identical captures
+                    # while the page is still animating accumulate into this one.
+                    step = self._long_notches if self._long_frames else 0.0
                     self._long_frames.append(frame)
+                    self._long_steps.append(step)
+                    self._long_notches = 0.0
                     self._long_last = frame
                     if self._long_label is not None:
                         try:
@@ -1903,8 +1916,14 @@ class CaptureOverlay:
                 pass
             self._long_tick_job = None
         frames = self._long_frames
+        steps = self._long_steps
         self._long_frames = []
-        log.info("longshot finish frames=%s", len(frames))
+        self._long_steps = []
+        log.info(
+            "longshot finish frames=%s notches=%.1f",
+            len(frames),
+            float(sum(steps)),
+        )
         if len(frames) >= 2:
             self._show_progress("正在拼接长图，请稍候…")
         self._long_preview_running = False
@@ -1921,17 +1940,17 @@ class CaptureOverlay:
         self.state = STATE_LONG
         threading.Thread(
             target=self._stitch_job,
-            args=(list(frames),),
+            args=(list(frames), list(steps)),
             daemon=True,
             name="overlay-stitch",
         ).start()
 
-    def _stitch_job(self, frames) -> None:
+    def _stitch_job(self, frames, steps=None) -> None:
         try:
             import time
 
             started = time.perf_counter()
-            image = self._ordered_stitch_frames(frames)
+            image = self._ordered_stitch_frames(frames, steps)
             log.info(
                 "longshot stitched %sx%s in %.2fs",
                 image.width,
