@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox
 from PIL import Image, ImageEnhance, ImageGrab, ImageTk
 
 from . import ui
-from .annotations import PALETTE, Annotation, render_annotations
+from .annotations import PALETTE, Annotation, annotation_bbox, render_annotations
 from .capture import virtual_screen
 from .panels import OcrPanel, PinWindow, TranslateWindow
 from .selection import SelectionRect
@@ -204,6 +204,31 @@ def _root_hwnd(window: tk.Misc) -> int:
     return int(handle or window.winfo_id())
 
 
+def _segment_distance(
+    px: float, py: float, x0: float, y0: float, x1: float, y1: float
+) -> float:
+    """Distance from a point to a line segment."""
+    dx, dy = x1 - x0, y1 - y0
+    if dx == 0 and dy == 0:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+
+
+def _copy_annotations(items) -> list[Annotation]:
+    return [
+        Annotation(
+            item.kind,
+            list(item.points),
+            item.color,
+            item.width,
+            item.text,
+            item.font_size,
+        )
+        for item in items
+    ]
+
+
 class CaptureOverlay:
     def __init__(
         self,
@@ -215,12 +240,25 @@ class CaptureOverlay:
         shot: Image.Image | None = None,
         bbox: tuple | None = None,
         initial_text: str = "",
+        annotations: list[Annotation] | None = None,
+        long_image: Image.Image | None = None,
+        on_pin_edit=None,
+        origin_session=None,
+        pin_anchor=None,
+        dim: bool = True,
+        edit_base: Image.Image | None = None,
     ):
         self.root = root
         self.engine = engine
         self.cfg = cfg
         self.mode = mode if mode in ("wechat", "ocr", "copy") else "wechat"
         self.on_done = on_done
+        self.on_pin_edit = on_pin_edit
+        self.origin_session = origin_session
+        self.pin_anchor = pin_anchor
+        self._edit_base = (
+            edit_base.convert("RGB") if edit_base is not None else None
+        )
         self.vx, self.vy, self.vw, self.vh = virtual_screen()
         if self.vw <= 0 or self.vh <= 0:
             raise RuntimeError("无法获取屏幕尺寸")
@@ -231,7 +269,10 @@ class CaptureOverlay:
             self.shot = shot.convert("RGB").copy()
         if self.shot.size != (self.vw, self.vh):
             self.shot = self.shot.resize((self.vw, self.vh), Image.LANCZOS)
-        self.dimmed = ImageEnhance.Brightness(self.shot).enhance(DIM_FACTOR)
+        if dim:
+            self.dimmed = ImageEnhance.Brightness(self.shot).enhance(DIM_FACTOR)
+        else:
+            self.dimmed = self.shot.copy()
 
         self.closed = False
         self.selection: SelectionRect | None = None
@@ -240,6 +281,13 @@ class CaptureOverlay:
         self.color = PALETTE[0]
         self.line_width = 4
         self.annotations: list[Annotation] = []
+        self._sel_ann: Annotation | None = None
+        self._hover_ann: Annotation | None = None
+        self._ann_drag: str | None = None
+        self._ann_drag_start = (0.0, 0.0)
+        self._ann_drag_orig: list[tuple[float, float]] | None = None
+        self._ann_drag_font = 0
+        self._ann_drag_box: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self.history: list[list[Annotation]] = [[]]
         self.history_index = 0
 
@@ -247,6 +295,14 @@ class CaptureOverlay:
         self._drag_start = (0, 0)
         self._drag_origin: SelectionRect | None = None
         self._drag_handle: str | None = None
+        self._move_ann_orig: (
+            list[tuple[Annotation, list[tuple[float, float]]]] | None
+        ) = None
+        self._scale_ann_orig: (
+            list[tuple[Annotation, list[tuple[float, float]], int, int]]
+            | None
+        ) = None
+        self._edit_preview_base: Image.Image | None = None
         self._prev_selection: SelectionRect | None = None
         self._prev_annotations: list[Annotation] = []
         self._prev_history: list[list[Annotation]] = [[]]
@@ -290,6 +346,9 @@ class CaptureOverlay:
         self._long_direction = 0  # 0 unlocked, +1 up, -1 down
         self._wheel_pending = False
         self._wheel_lock: _WheelLock | None = None
+        self._live_stitcher = None
+        self._live_pending: list = []
+        self._live_lock = threading.Lock()
 
         self._long_image: Image.Image | None = None
         self._long_base = None
@@ -311,6 +370,10 @@ class CaptureOverlay:
         self._long_live_count = 0
 
         self._build()
+        if annotations and long_image is None:
+            self.annotations = _copy_annotations(annotations)
+            self.history = [_copy_annotations(annotations)]
+            self.history_index = 0
         log.info("overlay opened mode=%s bbox=%s", self.mode, bbox)
 
         if bbox is not None and self.mode == "wechat":
@@ -335,7 +398,11 @@ class CaptureOverlay:
         self.canvas.focus_set()
         self._set_capture_excluded()
 
-        if self.state == STATE_EDIT:
+        if long_image is not None:
+            self._enter_long_preview(
+                long_image, initial_annotations=annotations
+            )
+        elif self.state == STATE_EDIT:
             self._enter_edit(initial_text)
         else:
             self._show_hint()
@@ -501,6 +568,7 @@ class CaptureOverlay:
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Motion>", self._on_motion)
         self.win.bind("<Button-3>", self._on_right_click)
         for widget in (self.win, self.canvas):
@@ -560,6 +628,107 @@ class CaptureOverlay:
             min(max(float(y), sel.y0), max(sel.y0, sel.y1 - 1)),
         )
 
+    def _edit_base_for_render(self) -> Image.Image | None:
+        if self._edit_base is None:
+            return None
+        if self._edit_preview_base is not None:
+            return self._edit_preview_base
+        return self._edit_base
+
+    def _scaled_selection(
+        self, origin: SelectionRect, handle: str, dx: int, dy: int
+    ) -> SelectionRect:
+        """Proportionally scale an in-place edited image from a handle."""
+        w, h = origin.width, origin.height
+        if w <= 0 or h <= 0:
+            return origin
+        want_w = want_h = None
+        if "e" in handle:
+            want_w = w + dx
+        elif "w" in handle:
+            want_w = w - dx
+        if "s" in handle:
+            want_h = h + dy
+        elif "n" in handle:
+            want_h = h - dy
+        if want_w is not None and want_h is not None:
+            rx = want_w / w
+            ry = want_h / h
+            scale = rx if abs(rx - 1.0) >= abs(ry - 1.0) else ry
+        elif want_w is not None:
+            scale = want_w / w
+        elif want_h is not None:
+            scale = want_h / h
+        else:
+            return origin
+        min_px = max(24, ui.S(32))
+        min_scale = max(min_px / w, min_px / h)
+        x0, y0, x1, y1 = origin.box()
+        if "w" in handle:
+            max_w = x1
+        elif "e" in handle:
+            max_w = self.vw - x0
+        else:
+            cx = (x0 + x1) / 2.0
+            max_w = min(self.vw, 2.0 * min(cx, self.vw - cx))
+        if "n" in handle:
+            max_h = y1
+        elif "s" in handle:
+            max_h = self.vh - y0
+        else:
+            cy = (y0 + y1) / 2.0
+            max_h = min(self.vh, 2.0 * min(cy, self.vh - cy))
+        max_scale = max(1.0, min(max_w / w, max_h / h))
+        scale = min(max(scale, min_scale), max_scale)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        if "w" in handle:
+            nx0 = x1 - new_w
+        elif "e" in handle:
+            nx0 = x0
+        else:
+            nx0 = int(round(x0 + (w - new_w) / 2.0))
+        if "n" in handle:
+            ny0 = y1 - new_h
+        elif "s" in handle:
+            ny0 = y0
+        else:
+            ny0 = int(round(y0 + (h - new_h) / 2.0))
+        nx0 = min(max(0, nx0), max(0, self.vw - new_w))
+        ny0 = min(max(0, ny0), max(0, self.vh - new_h))
+        return SelectionRect(nx0, ny0, nx0 + new_w, ny0 + new_h)
+
+    def _apply_scale_preview(self) -> None:
+        origin = self._drag_origin
+        sel = self.selection
+        base = self._edit_base
+        if origin is None or sel is None or base is None:
+            return
+        ow, oh = origin.width, origin.height
+        if ow <= 0 or oh <= 0:
+            return
+        sx = sel.width / ow
+        sy = sel.height / oh
+        s = (sx + sy) / 2.0
+        if self._scale_ann_orig is not None:
+            for ann, orig_points, width, font_size in self._scale_ann_orig:
+                ann.points = [
+                    (
+                        sel.x0 + (px - origin.x0) * sx,
+                        sel.y0 + (py - origin.y0) * sy,
+                    )
+                    for px, py in orig_points
+                ]
+                ann.width = max(1, int(round(width * s)))
+                ann.font_size = max(8, int(round(font_size * sy)))
+        if (sel.width, sel.height) == base.size:
+            self._edit_preview_base = None
+        else:
+            self._edit_preview_base = base.resize(
+                (max(1, sel.width), max(1, sel.height)),
+                Image.Resampling.BILINEAR,
+            )
+
     def _on_press(self, event) -> None:
         if self.closed or self.state == STATE_LONG:
             return
@@ -586,24 +755,83 @@ class CaptureOverlay:
                 self._drag_handle = handle
                 self._drag_start = (x, y)
                 self._drag_origin = self.selection
+                if self._edit_base is not None:
+                    self._scale_ann_orig = [
+                        (
+                            ann,
+                            [(float(px), float(py)) for px, py in ann.points],
+                            ann.width,
+                            ann.font_size,
+                        )
+                        for ann in self.annotations
+                    ]
+                    self._edit_preview_base = None
+                else:
+                    self._scale_ann_orig = None
                 self.state = STATE_EDIT
                 return
             if self.selection.contains(x, y):
-                if self.tool == "text":
-                    self._open_text((x, y))
-                    return
                 if self.tool is not None:
+                    hit = self._annotation_at_canvas(x, y, tolerance)
+                    if hit is not None:
+                        self._start_ann_drag(hit[0], hit[1], x, y)
+                        return
+                    if self.tool == "text":
+                        self._open_text((x, y))
+                        return
                     self._start_drawing(x, y)
                     return
+                hit = self._annotation_at_canvas(x, y, tolerance)
+                if hit is not None:
+                    self._start_ann_drag(hit[0], hit[1], x, y)
+                    return
+                if self._sel_ann is not None:
+                    self._sel_ann = None
+                    self._refresh()
                 self._drag_mode = "move"
                 self._drag_start = (x, y)
                 self._drag_origin = self.selection
+                if self._edit_base is not None:
+                    self._move_ann_orig = [
+                        (
+                            ann,
+                            [(float(px), float(py)) for px, py in ann.points],
+                        )
+                        for ann in self.annotations
+                    ]
+                else:
+                    self._move_ann_orig = None
+                self._scale_ann_orig = None
                 return
-            if self.tool is None:
+            if self.tool is None and self._edit_base is None:
                 self._begin_new_selection(x, y)
             return
 
         self._begin_new_selection(x, y)
+
+    def _on_double_click(self, event) -> str | None:
+        """Double-click inside the result copies the finished screenshot.
+
+        Works after selecting/editing (including while a drawing tool is still
+        selected) and on the long-image preview.  An open text box keeps its
+        own double-click gesture, so typing is never interrupted.
+        """
+        if self.closed or self.state not in (
+            STATE_EDIT,
+            STATE_DRAWING,
+            STATE_LONG_PREVIEW,
+        ):
+            return None
+        if self._text_entry is not None:
+            return None
+        x, y = self._point(event)
+        if self.state == STATE_LONG_PREVIEW:
+            if not self._long_view_contains(x, y):
+                return None
+        elif self.selection is None or not self.selection.contains(x, y):
+            return None
+        self.confirm()
+        return "break"
 
     def _on_long_preview_press(self, event) -> None:
         """Annotation tools work on the long-image preview."""
@@ -614,13 +842,26 @@ class CaptureOverlay:
             return
         if not self._long_view_contains(x, y):
             return
+        tolerance = max(ui.S(7), 5)
+        hit = self._annotation_at_canvas(x, y, tolerance)
+        if hit is not None:
+            self._start_ann_drag(hit[0], hit[1], x, y)
+            return
         if self.tool == "text":
             self._open_text((x, y))
             return
         if self.tool is not None:
             self._start_long_drawing(x, y)
+            return
+        if self._sel_ann is not None:
+            self._sel_ann = None
+            self._hover_ann = None
+            self._refresh()
 
     def _begin_new_selection(self, x: int, y: int) -> None:
+        self._sel_ann = None
+        self._hover_ann = None
+        self._ann_drag = None
         self._prev_selection = self.selection
         self._prev_annotations = list(self.annotations)
         self._prev_history = [list(item) for item in self.history]
@@ -635,7 +876,14 @@ class CaptureOverlay:
         self._refresh()
 
     def _on_drag(self, event) -> None:
-        if self.closed or self._drag_mode is None:
+        if self.closed:
+            return
+        if self._ann_drag is not None:
+            x, y = self._point(event)
+            self._mouse = (x, y)
+            self._drag_annotation(x, y)
+            return
+        if self._drag_mode is None:
             if self._drawing:
                 self._on_drawing_motion(event)
             return
@@ -649,13 +897,29 @@ class CaptureOverlay:
             dx = x - self._drag_start[0]
             dy = y - self._drag_start[1]
             self.selection = self._drag_origin.moved(dx, dy, self.vw, self.vh)
+            if self._edit_base is not None and self._move_ann_orig is not None:
+                adx = self.selection.x0 - self._drag_origin.x0
+                ady = self.selection.y0 - self._drag_origin.y0
+                for ann, orig_points in self._move_ann_orig:
+                    ann.points = [
+                        (px + adx, py + ady) for px, py in orig_points
+                    ]
             self._schedule_refresh()
         elif self._drag_mode == "resize" and self._drag_origin is not None:
             dx = x - self._drag_start[0]
             dy = y - self._drag_start[1]
-            self.selection = self._drag_origin.resized(
-                self._drag_handle or "se", dx, dy, self.vw, self.vh
-            )
+            if self._edit_base is not None:
+                self.selection = self._scaled_selection(
+                    self._drag_origin,
+                    self._drag_handle or "se",
+                    dx,
+                    dy,
+                )
+                self._apply_scale_preview()
+            else:
+                self.selection = self._drag_origin.resized(
+                    self._drag_handle or "se", dx, dy, self.vw, self.vh
+                )
             self._schedule_refresh()
         if self._drawing:
             self._on_drawing_motion(event)
@@ -665,6 +929,23 @@ class CaptureOverlay:
             return
         x, y = self._point(event)
         self._mouse = (x, y)
+        if self._ann_drag is not None:
+            ann = self._sel_ann
+            changed = (
+                ann is not None
+                and self._ann_drag_orig is not None
+                and (
+                    [tuple(p) for p in ann.points] != self._ann_drag_orig
+                    or ann.font_size != self._ann_drag_font
+                )
+            )
+            self._ann_drag = None
+            self._ann_drag_orig = None
+            if changed:
+                self._snapshot()
+            self._refresh()
+            self.focus_canvas()
+            return
         if self._drag_mode == "new":
             valid = (
                 self.selection is not None
@@ -693,6 +974,53 @@ class CaptureOverlay:
                 if self.state == STATE_EDIT:
                     self._show_toolbar()
         elif self._drag_mode in ("move", "resize"):
+            if (
+                self._edit_base is not None
+                and self._drag_origin is not None
+                and self.selection is not None
+            ):
+                origin = self._drag_origin
+                sel = self.selection
+                if self._drag_mode == "move":
+                    tdx = sel.x0 - origin.x0
+                    tdy = sel.y0 - origin.y0
+                    if tdx or tdy:
+                        for state_items in self.history:
+                            for item in state_items:
+                                item.points = [
+                                    (px + tdx, py + tdy)
+                                    for px, py in item.points
+                                ]
+                elif self._drag_mode == "resize":
+                    if (
+                        (sel.width, sel.height)
+                        != (origin.width, origin.height)
+                        and origin.width > 0
+                        and origin.height > 0
+                    ):
+                        sx = sel.width / origin.width
+                        sy = sel.height / origin.height
+                        s = (sx + sy) / 2.0
+                        for state_items in self.history:
+                            for item in state_items:
+                                item.points = [
+                                    (
+                                        sel.x0 + (px - origin.x0) * sx,
+                                        sel.y0 + (py - origin.y0) * sy,
+                                    )
+                                    for px, py in item.points
+                                ]
+                                item.width = max(1, int(round(item.width * s)))
+                                item.font_size = max(
+                                    8, int(round(item.font_size * sy))
+                                )
+                        self._edit_base = self._edit_base.resize(
+                            (max(1, sel.width), max(1, sel.height)),
+                            Image.Resampling.LANCZOS,
+                        )
+                    self._edit_preview_base = None
+            self._move_ann_orig = None
+            self._scale_ann_orig = None
             self.state = STATE_EDIT
             self._refresh()
             self._show_toolbar()
@@ -701,7 +1029,10 @@ class CaptureOverlay:
         self._drag_origin = None
         if self._drawing:
             self._finish_drawing(x, y)
-        self.focus_canvas()
+        # A click with the text tool opens its input on press; stealing focus
+        # back to the canvas here would close the empty box immediately.
+        if self._text_entry is None:
+            self.focus_canvas()
 
     def _schedule_refresh(self) -> None:
         if self._refresh_job is None:
@@ -714,6 +1045,8 @@ class CaptureOverlay:
     def _refresh(self) -> None:
         if self.closed:
             return
+        self.canvas.delete("ann_sel")
+        self.canvas.delete("ann_handle")
         if self.state == STATE_LONG_PREVIEW:
             self._rebuild_long_base()
             self._refresh_long()
@@ -728,7 +1061,10 @@ class CaptureOverlay:
             self._hide_selection()
             return
 
-        crop = self.shot.crop((x0, y0, x1, y1))
+        if self._edit_base is not None:
+            crop = self._edit_base_for_render().copy()
+        else:
+            crop = self.shot.crop((x0, y0, x1, y1))
         if self.annotations:
             crop = render_annotations(crop, self.annotations, origin=(x0, y0))
         self._photo_sel = ImageTk.PhotoImage(crop)
@@ -772,6 +1108,7 @@ class CaptureOverlay:
         ):
             self.canvas.tag_raise(item)
         self.canvas.tag_raise("preview")
+        self._draw_ann_selection()
 
         if self.state in (STATE_EDIT, STATE_DRAWING) and self.mode == "wechat":
             self._show_toolbar()
@@ -781,6 +1118,8 @@ class CaptureOverlay:
             self.toolbar.hide()
 
     def _hide_selection(self) -> None:
+        self.canvas.delete("ann_sel")
+        self.canvas.delete("ann_handle")
         for item in (
             self._selection_item,
             self._border,
@@ -874,14 +1213,39 @@ class CaptureOverlay:
         x, y = self._point(event)
         self._mouse = (x, y)
         if self.state == STATE_LONG_PREVIEW:
+            if (
+                not self._drawing
+                and self._ann_drag is None
+                and self._text_entry is None
+                and self._long_view_contains(x, y)
+            ):
+                self._hover_annotation(x, y)
             self._update_cursor(x, y)
             return
+        if (
+            self.state in (STATE_EDIT, STATE_DRAWING)
+            and not self._drawing
+            and self._drag_mode is None
+            and self._ann_drag is None
+            and self._text_entry is None
+        ):
+            self._hover_annotation(x, y)
         self._update_readout(x, y)
         self._update_cursor(x, y)
 
     def _update_cursor(self, x: int, y: int) -> None:
         if self.state == STATE_LONG_PREVIEW:
-            if self.tool and self._long_view_contains(x, y):
+            hit = None
+            if self._long_view_contains(x, y):
+                hit = self._annotation_at_canvas(x, y, max(ui.S(7), 5))
+            if hit is not None:
+                if hit[1].startswith("handle:"):
+                    cursor = SelectionRect.cursor_for_handle(
+                        hit[1].split(":", 1)[1]
+                    )
+                else:
+                    cursor = "fleur"
+            elif self.tool and self._long_view_contains(x, y):
                 cursor = "xterm" if self.tool == "text" else "crosshair"
             else:
                 cursor = "arrow"
@@ -890,14 +1254,26 @@ class CaptureOverlay:
             except tk.TclError:
                 pass
             return
-        if self.tool == "text" and self.selection and self.selection.contains(x, y):
-            cursor = "xterm"
-        elif self.state in (STATE_EDIT, STATE_DRAWING) and self.selection:
+        if self.state in (STATE_EDIT, STATE_DRAWING) and self.selection:
             handle = self.selection.handle_at(x, y, max(ui.S(7), 5))
             if handle is not None:
                 cursor = SelectionRect.cursor_for_handle(handle)
             elif self.selection.contains(x, y):
-                cursor = "crosshair" if self.tool else "fleur"
+                tolerance = max(ui.S(7), 5)
+                hit = self._annotation_at_canvas(x, y, tolerance)
+                if hit is not None:
+                    if hit[1].startswith("handle:"):
+                        cursor = SelectionRect.cursor_for_handle(
+                            hit[1].split(":", 1)[1]
+                        )
+                    else:
+                        cursor = "fleur"
+                elif self.tool == "text":
+                    cursor = "xterm"
+                elif self.tool:
+                    cursor = "crosshair"
+                else:
+                    cursor = "fleur"
             else:
                 cursor = "crosshair"
         else:
@@ -955,6 +1331,10 @@ class CaptureOverlay:
         if self.closed:
             return
         self.tool = tool
+        self._hover_ann = None
+        if self._sel_ann is not None:
+            self._sel_ann = None
+            self._refresh()
         self.toolbar.set_tool(tool)
         self._show_toolbar()
         x, y = self._mouse
@@ -1089,10 +1469,18 @@ class CaptureOverlay:
             self._points.append((cx, cy))
         ann = None
         if self.tool == "pen":
-            if len(self._points) >= 2:
+            moved = any(
+                math.hypot(px - self._start[0], py - self._start[1]) >= 3
+                for px, py in self._points
+            )
+            if len(self._points) >= 2 and moved:
                 ann = Annotation("pen", list(self._points), self.color, self.line_width)
         elif self.tool == "mosaic":
-            if self._points:
+            moved = any(
+                math.hypot(px - self._start[0], py - self._start[1]) >= 3
+                for px, py in self._points
+            )
+            if self._points and moved:
                 ann = Annotation(
                     "mosaic_brush",
                     list(self._points),
@@ -1124,7 +1512,15 @@ class CaptureOverlay:
             if self.state == STATE_LONG_PREVIEW:
                 ann = self._to_long_annotation(ann)
             self.annotations.append(ann)
+            self._sel_ann = ann
+            self._hover_ann = ann
             self._snapshot()
+            if self.tool is not None:
+                # One-shot drawing tool: after adding a mark, return to the
+                # move/select mode so dragging blank areas moves the picture
+                # instead of drawing another shape.
+                self.tool = None
+                self.toolbar.set_tool(None)
         self._refresh()
         self._show_toolbar()
         if ann is not None and self.state == STATE_LONG_PREVIEW:
@@ -1202,10 +1598,18 @@ class CaptureOverlay:
             if self.state == STATE_LONG_PREVIEW:
                 ann = self._to_long_annotation(ann)
             self.annotations.append(ann)
+            self._sel_ann = ann
+            self._hover_ann = ann
             self._snapshot()
             self._refresh()
             if self.state == STATE_LONG_PREVIEW:
                 log.info("long preview annotation added kind=text")
+        if self.tool == "text":
+            # Leaving the text tool active makes the next double-click land in
+            # a fresh empty text box instead of copying the finished image.
+            self.tool = None
+            self.toolbar.set_tool(None)
+            self._show_toolbar()
         self.focus_canvas()
 
     def _cancel_text(self) -> None:
@@ -1219,6 +1623,260 @@ class CaptureOverlay:
             except tk.TclError:
                 pass
         self.focus_canvas()
+
+    # ------------------------------------------------------ annotation edit
+    def _ann_scale(self) -> float:
+        if self.state == STATE_LONG_PREVIEW:
+            return max(0.01, float(self._long_scale))
+        return 1.0
+
+    def _ann_point_to_canvas(
+        self, px: float, py: float
+    ) -> tuple[float, float]:
+        if self.state == STATE_LONG_PREVIEW:
+            ox, oy = self._long_offset
+            scale = self._ann_scale()
+            return ox + px * scale, oy + py * scale - self._long_scroll
+        return float(px), float(py)
+
+    def _ann_point_from_canvas(
+        self, x: float, y: float
+    ) -> tuple[float, float]:
+        if self.state == STATE_LONG_PREVIEW:
+            ox, oy = self._long_offset
+            scale = self._ann_scale()
+            return (x - ox) / scale, (y - oy + self._long_scroll) / scale
+        return float(x), float(y)
+
+    def _annotation_at_canvas(
+        self, x: float, y: float, tolerance: float
+    ) -> tuple[Annotation, str] | None:
+        ax, ay = self._ann_point_from_canvas(x, y)
+        return self._annotation_hit(ax, ay, tolerance / self._ann_scale())
+
+    def _annotation_handles(
+        self, ann: Annotation
+    ) -> dict[str, tuple[float, float]]:
+        """Draggable handles of an annotation, in image coordinates."""
+        kind = ann.kind
+        box = annotation_bbox(ann)
+        if kind in ("rect", "mosaic", "text"):
+            x0, y0, x1, y1 = box
+            return {
+                "nw": (x0, y0),
+                "ne": (x1, y0),
+                "sw": (x0, y1),
+                "se": (x1, y1),
+            }
+        if kind in ("arrow", "line") and len(ann.points) >= 2:
+            return {
+                "p0": (ann.points[0][0], ann.points[0][1]),
+                "p1": (ann.points[-1][0], ann.points[-1][1]),
+            }
+        return {}
+
+    def _annotation_contains(
+        self, ann: Annotation, x: float, y: float, tolerance: float
+    ) -> bool:
+        if ann.kind in ("arrow", "line") and len(ann.points) >= 2:
+            (x0, y0) = ann.points[0]
+            (x1, y1) = ann.points[-1]
+            if ann.kind == "line":
+                y1 = y0
+            return _segment_distance(x, y, x0, y0, x1, y1) <= tolerance
+        x0, y0, x1, y1 = annotation_bbox(ann)
+        return (
+            x0 - tolerance <= x <= x1 + tolerance
+            and y0 - tolerance <= y <= y1 + tolerance
+        )
+
+    def _annotation_handle_hit(
+        self, x: float, y: float, tolerance: float
+    ) -> tuple[Annotation, str] | None:
+        """Handle-only hit test, used while a drawing tool is active."""
+        for ann in reversed(self.annotations):
+            for name, (hx, hy) in self._annotation_handles(ann).items():
+                if abs(x - hx) <= tolerance and abs(y - hy) <= tolerance:
+                    return ann, "handle:" + name
+        return None
+
+    def _annotation_hit(
+        self, x: float, y: float, tolerance: float
+    ) -> tuple[Annotation, str] | None:
+        """Topmost annotation at the point and which part was hit.
+
+        Handles are hit-tested for every annotation, not only the selected
+        one, so a corner can be grabbed directly without selecting first.
+        """
+        for ann in reversed(self.annotations):
+            for name, (hx, hy) in self._annotation_handles(ann).items():
+                if abs(x - hx) <= tolerance and abs(y - hy) <= tolerance:
+                    return ann, "handle:" + name
+            if self._annotation_contains(ann, x, y, tolerance):
+                return ann, "body"
+        return None
+
+    def _start_ann_drag(self, ann: Annotation, part: str, x: float, y: float) -> None:
+        log.info("annotation drag kind=%s part=%s", ann.kind, part)
+        ax, ay = self._ann_point_from_canvas(x, y)
+        self._sel_ann = ann
+        self._hover_ann = ann
+        self._ann_drag = part
+        self._ann_drag_start = (ax, ay)
+        self._ann_drag_orig = [(float(px), float(py)) for px, py in ann.points]
+        self._ann_drag_font = ann.font_size
+        self._ann_drag_box = annotation_bbox(ann)
+        self._drag_mode = None
+        if self.state != STATE_LONG_PREVIEW:
+            self.state = STATE_EDIT
+        self._refresh()
+
+    def _drag_annotation(self, x: float, y: float) -> None:
+        ann = self._sel_ann
+        if ann is None or self._ann_drag_orig is None:
+            return
+        if self.state == STATE_LONG_PREVIEW and self._long_image is not None:
+            sx0, sy0 = 0.0, 0.0
+            sx1, sy1 = float(self._long_image.width), float(self._long_image.height)
+        elif self.selection is not None:
+            sx0, sy0, sx1, sy1 = self.selection.box()
+        else:
+            return
+        part = self._ann_drag or "body"
+        ax, ay = self._ann_point_from_canvas(x, y)
+        dx = ax - self._ann_drag_start[0]
+        dy = ay - self._ann_drag_start[1]
+
+        if part == "body":
+            bx0, by0, bx1, by1 = self._ann_drag_box
+            dx = max(sx0 - bx0, min(dx, sx1 - bx1))
+            dy = max(sy0 - by0, min(dy, sy1 - by1))
+            ann.points = [(ox + dx, oy + dy) for ox, oy in self._ann_drag_orig]
+        elif part.startswith("handle:"):
+            handle = part.split(":", 1)[1]
+            if ann.kind in ("arrow", "line") and handle in ("p0", "p1"):
+                idx = 0 if handle == "p0" else len(ann.points) - 1
+                px, py = self._ann_drag_orig[idx]
+                nx = min(max(px + dx, sx0), sx1)
+                ny = min(max(py + dy, sy0), sy1)
+                pts = [list(p) for p in self._ann_drag_orig]
+                pts[idx] = [nx, ny]
+                if ann.kind == "line" and len(pts) >= 2:
+                    # The line tool draws horizontally: both ends share the y.
+                    pts[1 if idx == 0 else 0][1] = ny
+                ann.points = [(float(px), float(py)) for px, py in pts]
+            elif ann.kind in ("rect", "mosaic") and handle in (
+                "nw",
+                "ne",
+                "sw",
+                "se",
+            ):
+                bx0, by0, bx1, by1 = self._ann_drag_box
+                nx = bx0 + dx if "w" in handle else bx1 + dx
+                ny = by0 + dy if "n" in handle else by1 + dy
+                nx = min(max(nx, sx0), sx1)
+                ny = min(max(ny, sy0), sy1)
+                if "w" in handle:
+                    bx0 = nx
+                else:
+                    bx1 = nx
+                if "n" in handle:
+                    by0 = ny
+                else:
+                    by1 = ny
+                if bx1 < bx0:
+                    bx0, bx1 = bx1, bx0
+                if by1 < by0:
+                    by0, by1 = by1, by0
+                ann.points = [(bx0, by0), (bx1, by1)]
+            elif ann.kind == "text" and handle in ("nw", "ne", "sw", "se"):
+                bx0, by0, bx1, by1 = self._ann_drag_box
+                orig_w = max(1.0, bx1 - bx0)
+                orig_h = max(1.0, by1 - by0)
+                scale_x = (orig_w + (dx if "e" in handle else -dx)) / orig_w
+                scale_y = (orig_h + (dy if "s" in handle else -dy)) / orig_h
+                if abs(scale_x - 1.0) >= abs(scale_y - 1.0):
+                    scale = scale_x
+                else:
+                    scale = scale_y
+                scale = max(0.15, min(6.0, scale))
+                new_font = int(
+                    max(8, min(120, round(self._ann_drag_font * scale)))
+                )
+                probe = Annotation(
+                    "text",
+                    [(0.0, 0.0)],
+                    ann.color,
+                    ann.width,
+                    ann.text,
+                    new_font,
+                )
+                pb = annotation_bbox(probe)
+                new_w = max(1.0, pb[2] - pb[0])
+                new_h = max(1.0, pb[3] - pb[1])
+                desired_x0 = bx1 - new_w if "w" in handle else bx0
+                desired_y0 = by1 - new_h if "n" in handle else by0
+                desired_x0 = min(max(desired_x0, sx0), max(sx0, sx1 - new_w))
+                desired_y0 = min(max(desired_y0, sy0), max(sy0, sy1 - new_h))
+                ann.font_size = new_font
+                ann.points = [
+                    (desired_x0 - pb[0], desired_y0 - pb[1])
+                ]
+        self._schedule_refresh()
+
+    def _hover_annotation(self, x: float, y: float) -> None:
+        """Reveal an annotation's handles as soon as the mouse reaches it.
+
+        With a drawing tool active only the corner handles are offered, so
+        drawing over existing annotations keeps working everywhere else.
+        """
+        tolerance = max(ui.S(7), 6)
+        hit = self._annotation_at_canvas(x, y, tolerance)
+        ann = hit[0] if hit is not None else None
+        if ann is self._hover_ann and ann is self._sel_ann:
+            return
+        self._hover_ann = ann
+        if ann is not None:
+            if ann is not self._sel_ann:
+                self._sel_ann = ann
+                self._update_ann_selection()
+        elif self._sel_ann is not None:
+            self._sel_ann = None
+            self._update_ann_selection()
+
+    def _update_ann_selection(self) -> None:
+        self.canvas.delete("ann_sel")
+        self.canvas.delete("ann_handle")
+        self._draw_ann_selection()
+
+    def _draw_ann_selection(self) -> None:
+        ann = self._sel_ann
+        if ann is None or self.state not in (STATE_EDIT, STATE_LONG_PREVIEW):
+            return
+        box = annotation_bbox(ann)
+        if box[2] > box[0] and box[3] > box[1]:
+            cx0, cy0 = self._ann_point_to_canvas(box[0], box[1])
+            cx1, cy1 = self._ann_point_to_canvas(box[2], box[3])
+            self.canvas.create_rectangle(
+                cx0, cy0, cx1, cy1,
+                outline="#1e88e5", dash=(4, 3), tags="ann_sel"
+            )
+        r = max(4, ui.S(5))
+        for hx, hy in self._annotation_handles(ann).values():
+            chx, chy = self._ann_point_to_canvas(hx, hy)
+            self.canvas.create_rectangle(
+                chx - r,
+                chy - r,
+                chx + r,
+                chy + r,
+                fill="#ffffff",
+                outline="#1e88e5",
+                width=2,
+                tags="ann_handle",
+            )
+        self.canvas.tag_raise("ann_sel")
+        self.canvas.tag_raise("ann_handle")
+        self.canvas.tag_raise("preview")
 
     # -------------------------------------------------------------- history
     def _snapshot(self) -> None:
@@ -1253,6 +1911,8 @@ class CaptureOverlay:
         if self.history_index <= 0:
             return
         self.history_index -= 1
+        self._sel_ann = None
+        self._hover_ann = None
         self.annotations = [
             Annotation(
                 item.kind,
@@ -1274,6 +1934,8 @@ class CaptureOverlay:
         if self.history_index >= len(self.history) - 1:
             return
         self.history_index += 1
+        self._sel_ann = None
+        self._hover_ann = None
         self.annotations = [
             Annotation(
                 item.kind,
@@ -1315,7 +1977,10 @@ class CaptureOverlay:
         if sel is None:
             return self.shot.copy()
         x0, y0, x1, y1 = sel.box()
-        crop = self.shot.crop((x0, y0, x1, y1))
+        if self._edit_base is not None:
+            crop = self._edit_base_for_render().copy()
+        else:
+            crop = self.shot.crop((x0, y0, x1, y1))
         return render_annotations(crop, self.annotations, origin=(x0, y0))
 
     def _screen_bbox(self) -> tuple[int, int, int, int] | None:
@@ -1368,8 +2033,71 @@ class CaptureOverlay:
     def pin(self) -> None:
         if self.closed or self.state in (STATE_IDLE, STATE_SELECTING, STATE_LONG):
             return
+        if self._text_entry is not None:
+            self._commit_text()
         image = self._final_image()
-        PinWindow(self.root, image)
+        on_edit = on_reopen = on_new_capture = None
+        if self.on_pin_edit is not None:
+            callback = self.on_pin_edit
+            session = None
+            if self.state == STATE_LONG_PREVIEW and self._long_image is not None:
+                session = {
+                    "kind": "long",
+                    "long_image": self._long_image.copy(),
+                    "annotations": _copy_annotations(self.annotations),
+                }
+            elif self.selection is not None:
+                session_shot = self.shot
+                if self._edit_base is not None:
+                    session_shot = self.shot.copy()
+                    session_shot.paste(
+                        self._edit_base_for_render(),
+                        (self.selection.x0, self.selection.y0),
+                    )
+                session = {
+                    "kind": "crop",
+                    "shot": session_shot,
+                    "bbox": self._screen_bbox(),
+                    "annotations": _copy_annotations(self.annotations),
+                }
+            if session is not None:
+                if self.origin_session is not None:
+                    session["origin"] = self.origin_session
+                on_edit = (
+                    lambda pin, s=session, cb=callback: cb(
+                        "inplace",
+                        s,
+                        {
+                            "rect": pin.image_screen_rect(),
+                            "image": pin.image,
+                        },
+                    )
+                )
+                on_reopen = (
+                    lambda pin, s=session, cb=callback: cb("original", s, None)
+                )
+                on_new_capture = (
+                    lambda pin, cb=callback: cb("new", None, None)
+                )
+        initial_rect = self.pin_anchor
+        if (
+            initial_rect is not None
+            and self.state != STATE_LONG_PREVIEW
+            and self.selection is not None
+        ):
+            initial_rect = self._screen_bbox()
+        if initial_rect is not None:
+            x0, y0, x1, y1 = initial_rect
+            initial_rect = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+        PinWindow(
+            self.root,
+            image,
+            on_edit=on_edit,
+            on_reopen=on_reopen,
+            on_new_capture=on_new_capture,
+            initial_rect=initial_rect,
+        )
+        log.info("pinned screenshot %sx%s", image.width, image.height)
         self._finish("pinned", image)
 
     def _save_shortcut(self):
@@ -1554,6 +2282,9 @@ class CaptureOverlay:
         self._long_frames = []
         self._long_steps = []
         self._long_notches = 0.0
+        with self._live_lock:
+            self._live_stitcher = None
+            self._live_pending = []
         self._long_last = None
         self._long_key_state = {VK_F8: False, VK_F9: False}
         self._long_tick_count = 0
@@ -1584,12 +2315,13 @@ class CaptureOverlay:
         self._long_capture_tick()
 
     @staticmethod
-    def _long_hint_text(count: int, direction: int = 0) -> str:
+    def _long_hint_text(count: int, direction: int = 0, notches: float = 0.0) -> str:
+        wheel = f" · 滚轮 {notches:g} 格" if notches else ""
         if direction > 0:
-            return f"方向已锁定：向上 ↑ · 已捕获 {count} 帧"
+            return f"方向已锁定：向上 ↑ · 已捕获 {count} 帧{wheel}"
         if direction < 0:
-            return f"方向已锁定：向下 ↓ · 已捕获 {count} 帧"
-        return f"滚轮滚动 · 已捕获 {count} 帧"
+            return f"方向已锁定：向下 ↓ · 已捕获 {count} 帧{wheel}"
+        return f"滚轮滚动 · 已捕获 {count} 帧{wheel}"
 
     def _show_long_hint(self) -> None:
         bbox = self._screen_bbox() or (0, 0, 0, 0)
@@ -1769,7 +2501,7 @@ class CaptureOverlay:
         import time
 
         now = time.monotonic()
-        if now - self._long_preview_started < 0.35:
+        if now - self._long_preview_started < 0.2:
             return
         self._long_preview_started = now
         self._long_preview_running = True
@@ -1778,8 +2510,6 @@ class CaptureOverlay:
             target=self._live_preview_job,
             args=(
                 self._long_preview_seq,
-                list(self._long_frames),
-                list(self._long_steps),
                 self._long_preview_thumb_size,
                 self._long_direction,
             ),
@@ -1787,26 +2517,45 @@ class CaptureOverlay:
             name="overlay-live-preview",
         ).start()
 
-    def _live_preview_job(self, seq, frames, steps, size, direction) -> None:
+    def _live_preview_job(self, seq, size, direction) -> None:
+        """Extend the preview canvas with the frames captured since last time.
+
+        Re-stitching every frame on each update took seconds once a capture had
+        a few dozen frames, so the preview lagged behind the scroll.  Keeping a
+        :class:`LongStitcher` per capture makes each update cost one frame.
+        """
         try:
+            from .longshot import LongStitcher
+
+            with self._live_lock:
+                pending = self._live_pending
+                self._live_pending = []
+                stitcher = self._live_stitcher
+            if stitcher is None:
+                if not pending:
+                    return
+                stitcher = LongStitcher(pending[0][0].width)
+                with self._live_lock:
+                    self._live_stitcher = stitcher
+            for frame, step in pending:
+                if direction > 0:
+                    frame = frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                stitcher.add_frame(frame, step)
+            image = stitcher.image()
             if direction > 0:
-                frames = [
-                    frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-                    for frame in frames
-                ]
-                from .longshot import stitch_frames
-
-                image = stitch_frames(frames, steps=steps).transpose(
-                    Image.Transpose.FLIP_TOP_BOTTOM
-                )
-            else:
-                from .longshot import stitch_frames
-
-                image = stitch_frames(frames, steps=steps)
+                image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
             thumb = image.copy()
             thumb.thumbnail(size, Image.Resampling.LANCZOS)
             self._worker.put(
-                ("long_live", seq, thumb, image.width, image.height, len(frames), None)
+                (
+                    "long_live",
+                    seq,
+                    thumb,
+                    image.width,
+                    image.height,
+                    stitcher.frames,
+                    None,
+                )
             )
         except Exception as exc:  # noqa: BLE001
             self._worker.put(("long_live", seq, None, 0, 0, 0, str(exc)))
@@ -1855,11 +2604,16 @@ class CaptureOverlay:
                     self._long_steps.append(step)
                     self._long_notches = 0.0
                     self._long_last = frame
+                    with self._live_lock:
+                        self._live_pending.append((frame, step))
                     if self._long_label is not None:
                         try:
+                            total_notches = sum(self._long_steps) + self._long_notches
                             self._long_label.configure(
                                 text=self._long_hint_text(
-                                    len(self._long_frames), self._long_direction
+                                    len(self._long_frames),
+                                    self._long_direction,
+                                    total_notches,
                                 )
                             )
                         except tk.TclError:
@@ -1919,6 +2673,9 @@ class CaptureOverlay:
         steps = self._long_steps
         self._long_frames = []
         self._long_steps = []
+        with self._live_lock:
+            self._live_stitcher = None
+            self._live_pending = []
         log.info(
             "longshot finish frames=%s notches=%.1f",
             len(frames),
@@ -1974,6 +2731,11 @@ class CaptureOverlay:
                 pass
             self._long_tick_job = None
         self._long_preview_running = False
+        with self._live_lock:
+            self._live_stitcher = None
+            self._live_pending = []
+        self._long_frames = []
+        self._long_steps = []
         self._destroy_long_hint()
         self._destroy_long_preview()
         self._restore_after_long()
@@ -2025,11 +2787,17 @@ class CaptureOverlay:
             except tk.TclError:
                 pass
 
-    def _enter_long_preview(self, image: Image.Image) -> None:
+    def _enter_long_preview(
+        self, image: Image.Image, initial_annotations=None
+    ) -> None:
         self._hide_progress()
         self._long_image = image.convert("RGB")
-        self.annotations = []
-        self.history = [[]]
+        if initial_annotations:
+            self.annotations = _copy_annotations(initial_annotations)
+            self.history = [_copy_annotations(initial_annotations)]
+        else:
+            self.annotations = []
+            self.history = [[]]
         self.history_index = 0
         left, top, right, bottom = ui.work_area(self._screen_bbox() or (0, 0, 0, 0))
         max_w = max(ui.S(200), (right - left) - ui.S(80))
@@ -2149,6 +2917,7 @@ class CaptureOverlay:
         self.toolbar.place_for(
             bounds, self.vw, self.vh, self._toolbar_work_bounds()
         )
+        self._draw_ann_selection()
 
     # --------------------------------------------------------------- helpers
     def _show_toast(self, text: str, duration: int = 2200) -> None:
@@ -2431,9 +3200,14 @@ class CaptureOverlay:
                     _, direction, _ = event
                     if self._long_label is not None:
                         try:
+                            total_notches = (
+                                sum(self._long_steps) + self._long_notches
+                            )
                             self._long_label.configure(
                                 text=self._long_hint_text(
-                                    len(self._long_frames), direction
+                                    len(self._long_frames),
+                                    direction,
+                                    total_notches,
                                 )
                             )
                         except tk.TclError:

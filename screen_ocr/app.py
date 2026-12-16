@@ -14,6 +14,7 @@ from tkinter import messagebox
 from PIL import Image, ImageGrab
 
 from . import single_instance, ui
+from .annotations import Annotation
 from .capture import virtual_screen
 from .config import Config, config_path, load_config, save_config
 from .engine import OCREngine
@@ -125,6 +126,7 @@ class App:
                 self.cfg,
                 mode=self.cfg.after_capture,
                 on_done=self._overlay_done,
+                on_pin_edit=self._edit_pinned,
             )
         except Exception as exc:  # noqa: BLE001
             self._selector = None
@@ -203,11 +205,185 @@ class App:
                 shot=shot,
                 bbox=bbox,
                 initial_text=text,
+                on_pin_edit=self._edit_pinned,
             )
         except Exception as exc:  # noqa: BLE001
             self._selector = None
             log.exception("editor overlay failed")
             self._notify("无法打开编辑器", self._short(str(exc)))
+
+    def _edit_pinned(self, action, session, info=None) -> None:
+        kind = (session or {}).get("kind")
+        log.info("pin action=%s kind=%s", action, kind)
+        if self._quitting:
+            return
+        if action == "new":
+            self._close_result()
+            if self._selector is not None:
+                self._close_selector()
+            self._begin_capture()
+            return
+        if not isinstance(session, dict):
+            return
+        if self._selector is not None:
+            self._close_selector()
+        self._close_result()
+        try:
+            if action == "inplace" and info is not None:
+                self._open_pinned_inplace(session, info)
+            else:
+                self._open_pinned_original(session)
+        except Exception as exc:  # noqa: BLE001
+            self._selector = None
+            log.exception("pinned editor overlay failed")
+            self._notify("无法打开编辑器", self._short(str(exc)))
+
+    def _open_pinned_original(self, session) -> None:
+        original = session.get("origin") or session
+        if original.get("kind") == "long":
+            self._selector = CaptureOverlay(
+                self.root,
+                self.engine,
+                self.cfg,
+                mode="wechat",
+                on_done=self._overlay_done,
+                annotations=original.get("annotations"),
+                long_image=original.get("long_image"),
+                on_pin_edit=self._edit_pinned,
+            )
+        else:
+            self._selector = CaptureOverlay(
+                self.root,
+                self.engine,
+                self.cfg,
+                mode="wechat",
+                on_done=self._overlay_done,
+                shot=original.get("shot"),
+                bbox=original.get("bbox"),
+                annotations=original.get("annotations"),
+                on_pin_edit=self._edit_pinned,
+            )
+
+    def _open_pinned_inplace(self, session, info) -> None:
+        """Edit a pinned screenshot at its current screen position and size.
+
+        The existing pinned image (with its annotations) is redrawn at the
+        pinned window's moved/scaled rect and edited there; the desktop behind
+        stays visible instead of turning black.
+        """
+        vx, vy, vw, vh = virtual_screen()
+        rect = info
+        pin_image = None
+        if isinstance(info, dict):
+            rect = info.get("rect")
+            pin_image = info.get("image")
+        orig_annotations = session.get("annotations") or []
+        base = None
+        origin_x = origin_y = 0
+        try:
+            if session.get("kind") == "long":
+                base = session.get("long_image")
+                if base is None:
+                    raise ValueError("missing pinned long image")
+                base = base.convert("RGB")
+                origin_x, origin_y = 0, 0
+            else:
+                shot = session.get("shot")
+                bbox = session.get("bbox")
+                if shot is None or bbox is None:
+                    raise ValueError("missing pinned screenshot area")
+                origin_x = int(round(bbox[0] - vx))
+                origin_y = int(round(bbox[1] - vy))
+                x1 = int(round(bbox[2] - vx))
+                y1 = int(round(bbox[3] - vy))
+                base = shot.crop((origin_x, origin_y, x1, y1)).convert("RGB")
+        except Exception:
+            base = None
+        if base is not None:
+            try:
+                lo, hi = base.convert("L").getextrema()
+                if hi - lo <= 2 and pin_image is not None:
+                    plo, phi = pin_image.convert("L").getextrema()
+                    if phi - plo > 2:
+                        base = None
+            except Exception:
+                pass
+        if base is None:
+            if pin_image is None:
+                raise ValueError("missing pinned image")
+            base = pin_image.convert("RGB")
+            orig_annotations = []
+            origin_x = origin_y = 0
+        base_w, base_h = base.size
+        if base_w <= 0 or base_h <= 0:
+            raise ValueError("empty pinned image")
+        if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+            raise ValueError("missing pinned rect")
+        px, py, pw, ph = (int(value) for value in rect)
+        cx = int(round(px - vx))
+        cy = int(round(py - vy))
+        dw = max(1, min(int(pw), vw))
+        dh = max(1, min(int(ph), vh))
+        cx = min(max(0, cx), max(0, vw - dw))
+        cy = min(max(0, cy), max(0, vh - dh))
+        display = base.resize((dw, dh), Image.Resampling.LANCZOS)
+        try:
+            backdrop = ImageGrab.grab(all_screens=True).convert("RGB")
+        except Exception:
+            backdrop = None
+        if backdrop is None or backdrop.size != (vw, vh):
+            original_shot = session.get("shot")
+            if original_shot is not None:
+                backdrop = original_shot.convert("RGB")
+                if backdrop.size != (vw, vh):
+                    backdrop = backdrop.resize((vw, vh), Image.Resampling.LANCZOS)
+            else:
+                backdrop = Image.new("RGB", (vw, vh), (32, 34, 38))
+        backdrop = backdrop.copy()
+        sx = dw / base_w
+        sy = dh / base_h
+        scale = (sx + sy) / 2.0
+        annotations: list[Annotation] = []
+        for ann in orig_annotations:
+            points = [
+                (
+                    cx + (x - origin_x) * sx,
+                    cy + (y - origin_y) * sy,
+                )
+                for x, y in ann.points
+            ]
+            annotations.append(
+                Annotation(
+                    ann.kind,
+                    points,
+                    ann.color,
+                    max(1, int(round(ann.width * scale))),
+                    ann.text,
+                    max(8, int(round(ann.font_size * sy))),
+                )
+            )
+        bbox = (vx + cx, vy + cy, vx + cx + dw, vy + cy + dh)
+        log.info(
+            "pinned in-place edit kind=%s rect=%s scale=%.3f",
+            session.get("kind"),
+            (cx, cy, dw, dh),
+            scale,
+        )
+        self._selector = CaptureOverlay(
+            self.root,
+            self.engine,
+            self.cfg,
+            mode="wechat",
+            on_done=self._overlay_done,
+            shot=backdrop,
+            bbox=bbox,
+            annotations=annotations,
+            on_pin_edit=self._edit_pinned,
+            origin_session=session.get("origin") or session,
+            pin_anchor=bbox,
+            dim=False,
+            edit_base=display,
+        )
 
     def _fallback_shot(self, image, bbox) -> Image.Image:
         try:

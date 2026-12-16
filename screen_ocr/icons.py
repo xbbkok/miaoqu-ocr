@@ -59,6 +59,37 @@ def icon_photo(name: str, size: int, color: str = "#ffffff") -> ImageTk.PhotoIma
             fill=color,
         )
         line([(14, 6), (18, 10)], w=max(2, int(3.2 * factor)))
+    elif name == "edit":
+        line([(5, 18), (15, 8)], w=max(2, int(2.8 * factor)))
+        draw.polygon([p(4, 20), p(8, 19), p(5, 16)], fill=color)
+        line([(13, 6), (17, 10)], w=max(2, int(2.8 * factor)))
+        line([(5, 21), (19, 21)], w=max(1, width // 2))
+    elif name in ("reopen", "restore"):
+        draw.arc(
+            (*p(5, 5), *p(19, 19)),
+            start=35,
+            end=315,
+            fill=color,
+            width=width,
+        )
+        draw.polygon([p(12, 3), p(19, 5), p(14, 10)], fill=color)
+    elif name in ("camera", "newshot"):
+        draw.rounded_rectangle(
+            (*p(3, 7), *p(21, 19)),
+            radius=2 * factor,
+            outline=color,
+            width=width,
+        )
+        draw.rounded_rectangle(
+            (*p(8, 4), *p(16, 7)),
+            radius=max(1, factor),
+            fill=color,
+        )
+        draw.ellipse(
+            (*p(9, 10), *p(15, 16)),
+            outline=color,
+            width=max(1, width // 2),
+        )
     elif name == "mosaic":
         cell = 5
         for row in range(3):

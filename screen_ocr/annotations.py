@@ -135,6 +135,46 @@ def _pixelate_brush(image: Image.Image, ann: Annotation) -> None:
     )
 
 
+def annotation_bbox(ann: Annotation) -> tuple[float, float, float, float]:
+    """Bounding box of an annotation in image pixels (stroke included)."""
+    kind = ann.kind
+    if kind == "text":
+        if not ann.points:
+            return (0.0, 0.0, 0.0, 0.0)
+        x, y = ann.points[0]
+        font = _load_font(ann.font_size)
+        try:
+            draw = ImageDraw.Draw(Image.new("L", (1, 1)))
+            box = draw.multiline_textbbox(
+                (x, y),
+                ann.text or " ",
+                font=font,
+                spacing=max(2, ann.font_size // 6),
+                stroke_width=max(1, ann.font_size // 14),
+            )
+        except Exception:
+            box = (
+                x,
+                y,
+                x + ann.font_size * max(1, len(ann.text)),
+                y + ann.font_size,
+            )
+        return tuple(float(v) for v in box)  # type: ignore[return-value]
+    if kind in ("line", "arrow") and len(ann.points) >= 2:
+        (x0, y0), (x1, y1) = ann.points[0], ann.points[-1]
+        if kind == "line":
+            y1 = y0
+        pad = max(4.0, ann.width * 2.0)
+        return (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)
+    x0, y0, x1, y1 = ann.normalized()
+    pad = 0.0
+    if kind == "mosaic_brush":
+        pad = max(3.0, ann.width / 2.0)
+    elif kind == "pen":
+        pad = max(2.0, ann.width / 2.0)
+    return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+
+
 def render_annotations(
     base: Image.Image,
     annotations: list[Annotation],
