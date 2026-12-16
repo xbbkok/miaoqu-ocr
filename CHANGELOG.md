@@ -1,5 +1,27 @@
 # 更新日志 / Changelog
 
+## v1.2.9 — 2026-12-16
+
+### 中文
+
+- **置顶窗口增强**：支持拖动位置和拖边/角等比缩放；悬停按钮与右键菜单全部改为图标（二次编辑、重新截图、新建截图、取消置顶），去掉窗口黑边。
+- **原地二次编辑**：编辑时不再重新截图、背景不再黑屏，直接在置顶窗口当前移动/缩放后的位置和尺寸编辑上一次置顶的截图内容。
+- **编辑结果可移动/缩放**：在选区内拖动可整体移动编辑后的图像，拖动 8 个手柄可等比缩放，底图与所有标注（矩形、线、文字、画笔等）同步变换；重新置顶后保持新位置和尺寸。
+- **重新截图 / 新建截图**：二次编辑时可回到最初冻结的原始截图画面，或按变化后的当前界面重新截屏。
+- **标注可自由调整**：矩形/马赛克四角缩放与内部移动、横线/箭头端点拖动与整体移动、文字内部移动与四角按比例缩放、画笔/马赛克内部移动；新建标注后立即显示蓝色虚线手柄，长图预览同样支持。
+- **交互优化**：编辑后双击选区可直接复制成品到剪贴板；文字与绘图工具单次生效，画完后在空白处拖动不会继续画框，而是移动图像/选区；画笔与马赛克误点不落笔。
+- **长截图继续改进**：处理快速跳帧、平滑/亚像素滚动、页面动画区域和固定顶栏/输入栏，实时预览与最终拼接同步，减少重复、错位与重影。
+
+### English
+
+- **Pinned window upgrades**: drag to move and resize proportionally from any edge/corner; hover buttons and context menu are now icons only (re-edit, reopen original, new capture, close) with no black border.
+- **In-place re-edit**: editing no longer re-captures the screen or dims to black; the pinned screenshot is edited directly at its current moved/resized position and size.
+- **Move and scale the edited result**: drag inside the selection to move the edited image and use the 8 handles to scale it proportionally, with the base image and all annotations (rectangles, lines, text, pen, etc.) transformed together; re-pinning keeps the new position and size.
+- **Reopen original / new capture**: return to the original frozen screenshot, or capture the current screen again.
+- **Editable annotations**: corner-resize and move rectangles/mosaics, drag line/arrow endpoints or move them, move and proportionally scale text, and move pen/mosaic strokes; new annotations immediately show blue dashed handles, including in the long-image preview.
+- **Interaction fixes**: double-click the selection to copy the finished result; drawing tools are one-shot so dragging a blank area moves the image/selection instead of drawing another shape; stray pen/mosaic clicks leave no mark.
+- **Long-capture improvements**: better handling of fast frame jumps, smooth/fractional scrolling, animated page regions and fixed headers/input bars, with live preview matching the final stitch and fewer duplicates, misalignments and ghosting.
+
 ## v1.2.8 — 2026-12-07
 
 ### 中文
