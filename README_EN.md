@@ -17,12 +17,12 @@ A screenshot OCR and annotation tool for Windows: double-click the tray icon or 
   - **WeChat-style**: stay in the overlay; the toolbar sticks to the selection, which can be moved and resized in 8 directions.
   - **OCR result**: show an editable result window; it can open the same WeChat-style editor.
   - **Screenshot only**: skip OCR and copy the image directly.
-- **Annotation tools**: rectangle, horizontal line, arrow, pen, mosaic brush, text; color, width, undo/redo; save PNG/JPG, copy image, pin to desktop.
+- **Annotation tools**: rectangle, horizontal line, arrow, pen, mosaic brush, rectangular redaction, text; mosaic offers blur/pixel/solid styles; color, width, undo/redo; save PNG/JPG, copy image, pin to desktop.
 - **WeChat-style shortcuts**: `Enter` / `Ctrl+C` copy and exit, `Esc` exit, `Ctrl+S` save, `Ctrl+Z/Y` undo/redo.
 - **Scrolling capture**: click “滚动截图”; the selection updates live while the page scrolls, with a live stitched preview next to it. The direction locks on the first notch and cannot scroll back. Then click “完成 (Enter)” or press `F8`; the long-image preview can be annotated and scrolled with the wheel.
 - **One-click redaction**: detects phone numbers, ID cards, bank cards, emails and faces; names and custom content can be masked manually.
 - **Text extraction and translation**: “提取文字” opens a floating panel with copy and optional translation to Chinese/English/Japanese/Korean.
-- **Pinned window**: drag to move and resize proportionally from any edge/corner; hover icons (re-edit, reopen original, new capture, `×`) and context menu; re-edit happens in place and the edited image can be moved or scaled proportionally.
+- **Pinned window**: right-drag to move and left-drag any edge/corner to resize proportionally; hover icons (re-edit, reopen original, new capture, `×`) and context menu; re-edit happens in place and the edited image can be moved with right-drag or scaled proportionally.
 - **Two copy buttons** in the result window: **Copy screenshot** and **Copy text**.
 - **Bilingual documentation**, Chinese first.
 - **Portable**: single-file exe, portable zip, and installer.
@@ -33,10 +33,10 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
 
 | File | Description |
 |---|---|
-| `MiaoQuOCR-1.2.9-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
-| `MiaoQuOCR-1.2.9-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
-| `MiaoQuOCR-1.2.9-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
-| `MiaoQuOCR-1.2.9-source.zip` | Source archive (model weights not included) |
+| `MiaoQuOCR-1.2.10-Setup.exe` | Installer (recommended), per-user, Start Menu/desktop shortcuts, optional autostart |
+| `MiaoQuOCR-1.2.10-portable.exe` | Single-file portable exe; extracts on each launch, slower start |
+| `MiaoQuOCR-1.2.10-win64.zip` | Portable folder; unzip and run `MiaoQuOCR.exe` |
+| `MiaoQuOCR-1.2.10-source.zip` | Source archive (model weights not included) |
 | `SHA256SUMS.txt` | Release file checksums |
 
 **Requirements**: Windows 10/11 64-bit. The installer installs for the current user and does not need admin rights.
@@ -50,7 +50,7 @@ Get the [latest release](https://github.com/xbbkok/miaoqu-ocr/releases/latest):
    - **OCR**: a result window appears; text may be copied automatically; click “标注编辑” to open the same WeChat-style editor.
    - **Screenshot only**: the image is copied to the clipboard immediately.
 4. WeChat-style toolbar:
-   - **Rectangle / Horizontal line / Arrow / Pen / Mosaic / Text**: select, then drag inside the selection. After one mark the tool returns to move mode, so dragging a blank area moves the image/selection; click the active tool again to deselect it.
+   - **Rectangle / Horizontal line / Arrow / Pen / Mosaic brush / Rectangular redaction / Text**: select, then drag inside the selection. After one mark the tool returns to move mode; mosaic tools offer Blur / Pixel / Solid styles; hold the **right mouse button** and drag to move the whole image/selection (left-dragging a blank area does not move it); click the active tool again to deselect it.
    - **Undo / Redo**, color swatches, width `2/4/6`.
    - **Save** (PNG/JPG), **Pin** (the top-right `×` closes it), **Copy and exit** (green ✓).
    - **Scrolling capture**: the selection refreshes live and a stitched preview follows next to it; scroll the wheel inside it (the direction locks, no scrolling back), then click “完成 (Enter)” or press `F8`; `Esc`/`F9` cancels; the long preview can still be annotated.

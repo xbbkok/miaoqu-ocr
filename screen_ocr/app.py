@@ -360,6 +360,7 @@ class App:
                     max(1, int(round(ann.width * scale))),
                     ann.text,
                     max(8, int(round(ann.font_size * sy))),
+                    ann.style,
                 )
             )
         bbox = (vx + cx, vy + cy, vx + cx + dw, vy + cy + dh)

@@ -20,7 +20,8 @@ _TOOLS = (
     ("line", "横线"),
     ("arrow", "箭头"),
     ("pen", "画笔"),
-    ("mosaic", "马赛克"),
+    ("mosaic", "马赛克画笔"),
+    ("mosaic_rect", "矩形打码"),
     ("text", "文字"),
 )
 
@@ -32,6 +33,12 @@ _ACTIONS = (
     ("scroll", "滚动截图", "longshot"),
     ("redact", "一键打码", "auto_redact"),
     ("ocr", "提取文字", "extract_text"),
+)
+
+_MOSAIC_STYLES = (
+    ("blur", "模糊"),
+    ("pixel", "马赛克"),
+    ("solid", "纯色"),
 )
 
 
@@ -52,6 +59,8 @@ class Toolbar(tk.Frame):
         self._action_buttons: dict[str, tk.Button] = {}
         self._swatches: dict[str, tk.Canvas] = {}
         self._width_buttons: dict[int, tk.Button] = {}
+        self._style_buttons: dict[str, tk.Button] = {}
+        self.mosaic_style = getattr(controller, "mosaic_style", "blur")
         self._tip = None
         self._tip_job = None
         self._tip_text = ""
@@ -62,17 +71,21 @@ class Toolbar(tk.Frame):
         self._options_row.pack(fill="x", padx=ui.S(6), pady=(ui.S(5), 0))
         self._main = tk.Frame(self, bg=BG)
         self._main.pack(fill="x", padx=ui.S(6), pady=ui.S(5))
+        self._color_group = tk.Frame(self._options_row, bg=BG)
+        self._width_group = tk.Frame(self._options_row, bg=BG)
+        self._style_group = tk.Frame(self._options_row, bg=BG)
         self._build_options()
         self._build_main()
         self._options_row.pack_forget()
         self.set_color(getattr(controller, "color", PALETTE[0]))
         self.set_width(getattr(controller, "line_width", 4))
+        self.set_mosaic_style(self.mosaic_style)
         self.set_history(False, False)
 
     # ----------------------------------------------------------------- build
     def _build_options(self) -> None:
         label = tk.Label(
-            self._options_row,
+            self._color_group,
             text="颜色",
             bg=BG,
             fg=MUTED,
@@ -81,7 +94,7 @@ class Toolbar(tk.Frame):
         label.pack(side="left", padx=(0, ui.S(4)))
         for color in PALETTE:
             swatch = tk.Canvas(
-                self._options_row,
+                self._color_group,
                 width=ui.S(15),
                 height=ui.S(15),
                 bg=color,
@@ -95,15 +108,13 @@ class Toolbar(tk.Frame):
             swatch.bind("<Button-1>", lambda _e, c=color: self.controller.set_color(c))
             self._swatches[color] = swatch
 
-        tk.Frame(self._options_row, bg=BORDER, width=1, height=ui.S(16)).pack(
-            side="left", padx=ui.S(8)
-        )
+        self._separator(self._width_group)
         tk.Label(
-            self._options_row, text="粗细", bg=BG, fg=MUTED, font=ui.font(10)
+            self._width_group, text="粗细", bg=BG, fg=MUTED, font=ui.font(10)
         ).pack(side="left", padx=(0, ui.S(4)))
         for width in (2, 4, 6):
             btn = tk.Button(
-                self._options_row,
+                self._width_group,
                 text=str(width),
                 command=lambda w=width: self.controller.set_width(w),
                 font=ui.font(10, "bold"),
@@ -121,6 +132,31 @@ class Toolbar(tk.Frame):
             )
             btn.pack(side="left", padx=ui.S(2))
             self._width_buttons[width] = btn
+
+        self._separator(self._style_group)
+        tk.Label(
+            self._style_group, text="样式", bg=BG, fg=MUTED, font=ui.font(10)
+        ).pack(side="left", padx=(0, ui.S(4)))
+        for key, text in _MOSAIC_STYLES:
+            btn = tk.Button(
+                self._style_group,
+                text=text,
+                command=lambda k=key: self.controller.set_mosaic_style(k),
+                font=ui.font(10, "bold"),
+                bg=BG,
+                fg=FG,
+                activebackground=HOVER,
+                activeforeground=FG,
+                relief="flat",
+                bd=0,
+                padx=ui.S(5),
+                pady=0,
+                takefocus=0,
+                highlightthickness=0,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=ui.S(2))
+            self._style_buttons[key] = btn
 
     def _build_main(self) -> None:
         for key, label in _TOOLS:
@@ -201,6 +237,15 @@ class Toolbar(tk.Frame):
         self.controller.set_tool(None if self.current_tool == key else key)
         self.controller.focus_canvas()
 
+    def _layout_options(self, tool: str | None) -> None:
+        for group in (self._color_group, self._width_group, self._style_group):
+            group.pack_forget()
+        self._color_group.pack(side="left")
+        if tool != "mosaic_rect":
+            self._width_group.pack(side="left")
+        if tool in ("mosaic", "mosaic_rect"):
+            self._style_group.pack(side="left")
+
     def set_tool(self, tool: str | None) -> None:
         self.current_tool = tool
         for key, btn in self._tool_buttons.items():
@@ -212,8 +257,18 @@ class Toolbar(tk.Frame):
         if tool is None:
             self._options_row.pack_forget()
         else:
+            self._layout_options(tool)
             self._options_row.pack(
                 fill="x", padx=ui.S(6), pady=(ui.S(5), 0), before=self._main
+            )
+
+    def set_mosaic_style(self, style: str) -> None:
+        self.mosaic_style = style
+        for key, btn in self._style_buttons.items():
+            active = key == style
+            btn.configure(
+                bg=ACTIVE if active else BG,
+                activebackground=ACTIVE if active else HOVER,
             )
 
     def set_color(self, color: str) -> None:

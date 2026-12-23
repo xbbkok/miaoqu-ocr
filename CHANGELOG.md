@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## v1.2.10 — 2026-12-23
+
+### 中文
+
+- **整体移动统一改为右键拖动**：普通截图编辑、置顶后的悬浮窗、置顶后的二次编辑都支持按住**鼠标右键**拖动整体移动；左键在空白处或置顶图片内部拖动不再移动（置顶窗左键拖动边缘/角仍可等比缩放）。
+- **标注随截图移动**：移动截图/选区时，矩形、文字、横线、箭头、画笔、马赛克等标注同步平移，保持相对位置；撤销/重做历史同步更新。
+- **新增矩形打码工具**：工具栏新增带框线的打码按钮，拖动即可拉出矩形区域进行打码，与马赛克画笔并存；长图预览也可使用。
+- **马赛克样式可选**：选中马赛克画笔或矩形打码后，可在工具栏选择样式：**模糊**（柔和磨砂）、**马赛克**（均匀方块像素）、**纯色**（不透明色块，未手动选色时默认黑色，也可用色板选择其他颜色）。
+- 样式与颜色会随标注保存，在撤销/重做、置顶二次编辑和缩放后保持不变；一键打码同样使用当前样式。
+- 修复普通截图编辑中移动截图时已画标注不跟随的问题。
+
+### English
+
+- **Right-drag overall move everywhere**: normal screenshot editing, the pinned floating window and in-place re-editing all move the whole screenshot by holding the **right mouse button** and dragging. Left-dragging a blank area or the interior of a pinned window no longer moves it (left-dragging a pinned window's edge/corner still resizes proportionally).
+- **Annotations follow the screenshot**: moving the screenshot/selection translates rectangles, text, lines, arrows, pen and mosaic annotations together, keeping their relative positions; undo/redo history is translated as well.
+- **New rectangular redaction tool**: a new toolbar button lets you drag a box to redact a rectangular area, alongside the mosaic brush; also works in the long-image preview.
+- **Selectable mosaic styles**: with the mosaic brush or rectangular redaction selected, choose **Blur** (soft frosted blur), **Pixel** (even square blocks) or **Solid** (opaque fill, black by default unless another palette color is chosen).
+- Styles and colors are preserved through undo/redo, pinned re-editing and scaling; one-click redaction uses the current style too.
+- Fixed annotations not following the screenshot when moving the selection in normal screenshot editing.
+
 ## v1.2.9 — 2026-12-17
 
 ### 中文

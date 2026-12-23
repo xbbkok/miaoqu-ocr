@@ -107,6 +107,29 @@ def icon_photo(name: str, size: int, color: str = "#ffffff") -> ImageTk.PhotoIma
                         outline=color,
                         width=max(1, width // 2),
                     )
+    elif name == "mosaic_rect":
+        draw.rounded_rectangle(
+            (*p(3, 5), *p(21, 19)),
+            radius=2 * factor,
+            outline=color,
+            width=width,
+        )
+        cell = 4
+        for row in range(2):
+            for col in range(3):
+                x = 7 + col * cell
+                y = 9 + row * cell
+                if (row + col) % 2 == 0:
+                    draw.rectangle(
+                        (*p(x, y), *p(x + cell - 1, y + cell - 1)),
+                        fill=color,
+                    )
+                else:
+                    draw.rectangle(
+                        (*p(x, y), *p(x + cell - 1, y + cell - 1)),
+                        outline=color,
+                        width=max(1, width // 2),
+                    )
     elif name == "text":
         line([(5, 5), (19, 5)], w=max(2, int(2.6 * factor)))
         line([(12, 5), (12, 20)], w=max(2, int(2.6 * factor)))

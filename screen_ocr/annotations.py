@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 PALETTE = [
     "#e53935",  # red
@@ -33,6 +33,7 @@ class Annotation:
     width: int = 3
     text: str = ""
     font_size: int = 24
+    style: str = ""  # mosaic fill: blur (default), pixel, solid
 
     def normalized(self) -> tuple[float, float, float, float]:
         xs = [p[0] for p in self.points] or [0.0]
@@ -89,28 +90,91 @@ def _arrow_head(
         draw.line((end, (hx, hy)), fill=color, width=width)
 
 
-def _pixelate(image: Image.Image, box: tuple[float, float, float, float]) -> None:
+def _hex_rgb(color: str, default: tuple[int, int, int] = (0, 0, 0)) -> tuple[int, int, int]:
+    try:
+        value = color.strip().lstrip("#")
+        if len(value) == 3:
+            value = "".join(ch * 2 for ch in value)
+        return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+    except Exception:
+        return default
+
+
+def _blurred_region(region: Image.Image) -> Image.Image:
+    """Smooth frosted blur that reads as "obscured" rather than blocky tiles."""
+    w, h = region.size
+    if w < 2 or h < 2:
+        return region.copy()
+    factor = max(6, min(18, int(round(min(w, h) * 0.35))))
+    small = region.resize(
+        (max(1, w // factor), max(1, h // factor)),
+        Image.Resampling.BOX,
+    )
+    out = small.resize(region.size, Image.Resampling.BICUBIC)
+    radius = max(3.0, min(20.0, min(w, h) * 0.09))
+    return out.filter(ImageFilter.GaussianBlur(radius))
+
+
+def _pixelated_region(region: Image.Image) -> Image.Image:
+    """Classic square mosaic with evenly averaged blocks."""
+    w, h = region.size
+    if w < 2 or h < 2:
+        return region.copy()
+    block = max(8, min(18, int(round(min(w, h) / 4))))
+    cols = max(1, w // block)
+    rows = max(1, h // block)
+    small = region.resize((cols, rows), Image.Resampling.BOX)
+    return small.resize(region.size, Image.Resampling.NEAREST)
+
+
+def _clamp_box(
+    image: Image.Image, box: tuple[float, float, float, float]
+) -> tuple[int, int, int, int] | None:
     x0, y0, x1, y1 = (int(round(v)) for v in box)
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(image.width, x1), min(image.height, y1)
     if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    return x0, y0, x1, y1
+
+
+def _obscure(image: Image.Image, box: tuple[float, float, float, float]) -> None:
+    bounds = _clamp_box(image, box)
+    if bounds is None:
         return
-    region = image.crop((x0, y0, x1, y1))
-    block = max(8, min(28, int(min(region.width, region.height) / 3)))
-    small = region.resize(
-        (max(1, region.width // block), max(1, region.height // block)),
-        Image.Resampling.NEAREST,
-    )
-    image.paste(small.resize(region.size, Image.Resampling.NEAREST), (x0, y0))
+    x0, y0, x1, y1 = bounds
+    region = image.crop(bounds)
+    image.paste(_blurred_region(region), (x0, y0))
 
 
-def _pixelate_brush(image: Image.Image, ann: Annotation) -> None:
-    """Pixelate a round brush stroke (the WeChat-style mosaic tool)."""
+def _pixelate(image: Image.Image, box: tuple[float, float, float, float]) -> None:
+    bounds = _clamp_box(image, box)
+    if bounds is None:
+        return
+    x0, y0, x1, y1 = bounds
+    region = image.crop(bounds)
+    image.paste(_pixelated_region(region), (x0, y0))
+
+
+def _solid(
+    image: Image.Image,
+    box: tuple[float, float, float, float],
+    color: str,
+) -> None:
+    bounds = _clamp_box(image, box)
+    if bounds is None:
+        return
+    image.paste(_hex_rgb(color), bounds)
+
+
+def _brush_mask(
+    size: tuple[int, int], ann: Annotation
+) -> Image.Image | None:
     points = [(int(round(x)), int(round(y))) for x, y in ann.points]
     if not points:
-        return
+        return None
     radius = max(6, int(ann.width))
-    mask = Image.new("L", image.size, 0)
+    mask = Image.new("L", size, 0)
     mdraw = ImageDraw.Draw(mask)
     if len(points) == 1:
         x, y = points[0]
@@ -123,16 +187,59 @@ def _pixelate_brush(image: Image.Image, ann: Annotation) -> None:
         cap = max(1, radius // 2)
         for x, y in (points[0], points[-1]):
             mdraw.ellipse((x - cap, y - cap, x + cap, y + cap), fill=255)
+    return mask
+
+
+def _obscure_brush(image: Image.Image, ann: Annotation) -> None:
+    """Soften a round brush stroke (the WeChat-style mosaic tool)."""
+    mask = _brush_mask(image.size, ann)
+    if mask is None:
+        return
+    bbox = mask.getbbox()
+    if bbox is None:
+        return
+    radius = max(6, int(ann.width))
+    pad = max(8, radius)
+    ex0 = max(0, bbox[0] - pad)
+    ey0 = max(0, bbox[1] - pad)
+    ex1 = min(image.width, bbox[2] + pad)
+    ey1 = min(image.height, bbox[3] + pad)
+    if ex1 - ex0 < 2 or ey1 - ey0 < 2:
+        return
+    region = image.crop((ex0, ey0, ex1, ey1))
+    blurred = _blurred_region(region)
+    mask_crop = mask.crop((ex0, ey0, ex1, ey1)).filter(
+        ImageFilter.GaussianBlur(1.2)
+    )
+    image.paste(
+        Image.composite(blurred, region, mask_crop),
+        (ex0, ey0),
+    )
+
+
+def _pixelate_brush(image: Image.Image, ann: Annotation) -> None:
+    mask = _brush_mask(image.size, ann)
+    if mask is None:
+        return
     bbox = mask.getbbox()
     if bbox is None:
         return
     region = image.crop(bbox)
-    pixelated = region.copy()
-    _pixelate(pixelated, (0, 0, region.width, region.height))
+    pixelated = _pixelated_region(region)
     image.paste(
         Image.composite(pixelated, region, mask.crop(bbox)),
         (bbox[0], bbox[1]),
     )
+
+
+def _solid_brush(image: Image.Image, ann: Annotation) -> None:
+    mask = _brush_mask(image.size, ann)
+    if mask is None:
+        return
+    bbox = mask.getbbox()
+    if bbox is None:
+        return
+    image.paste(_hex_rgb(ann.color), bbox, mask.crop(bbox))
 
 
 def annotation_bbox(ann: Annotation) -> tuple[float, float, float, float]:
@@ -199,10 +306,22 @@ def render_annotations(
     for ann in annotations:
         kind = ann.kind
         if kind == "mosaic":
-            _pixelate(image, ann.normalized())
+            style = (ann.style or "blur").lower()
+            if style == "pixel":
+                _pixelate(image, ann.normalized())
+            elif style == "solid":
+                _solid(image, ann.normalized(), ann.color)
+            else:
+                _obscure(image, ann.normalized())
             continue
         if kind == "mosaic_brush":
-            _pixelate_brush(image, ann)
+            style = (ann.style or "blur").lower()
+            if style == "pixel":
+                _pixelate_brush(image, ann)
+            elif style == "solid":
+                _solid_brush(image, ann)
+            else:
+                _obscure_brush(image, ann)
             continue
         if kind == "rect":
             draw.rectangle(

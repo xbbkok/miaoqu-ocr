@@ -224,6 +224,7 @@ def _copy_annotations(items) -> list[Annotation]:
             item.width,
             item.text,
             item.font_size,
+            item.style,
         )
         for item in items
     ]
@@ -280,6 +281,7 @@ class CaptureOverlay:
         self.tool: str | None = None
         self.color = PALETTE[0]
         self.line_width = 4
+        self.mosaic_style = "blur"
         self.annotations: list[Annotation] = []
         self._sel_ann: Annotation | None = None
         self._hover_ann: Annotation | None = None
@@ -303,6 +305,8 @@ class CaptureOverlay:
             | None
         ) = None
         self._edit_preview_base: Image.Image | None = None
+        self._right_moving = False
+        self._right_moved = False
         self._prev_selection: SelectionRect | None = None
         self._prev_annotations: list[Annotation] = []
         self._prev_history: list[list[Annotation]] = [[]]
@@ -570,6 +574,9 @@ class CaptureOverlay:
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<ButtonPress-3>", self._on_right_press)
+        self.canvas.bind("<B3-Motion>", self._on_right_drag)
+        self.canvas.bind("<ButtonRelease-3>", self._on_right_release)
         self.win.bind("<Button-3>", self._on_right_click)
         for widget in (self.win, self.canvas):
             widget.bind("<Escape>", self._on_escape)
@@ -729,6 +736,19 @@ class CaptureOverlay:
                 Image.Resampling.BILINEAR,
             )
 
+    def _begin_move_drag(self, x: int, y: int) -> None:
+        self._drag_mode = "move"
+        self._drag_start = (x, y)
+        self._drag_origin = self.selection
+        self._move_ann_orig = [
+            (
+                ann,
+                [(float(px), float(py)) for px, py in ann.points],
+            )
+            for ann in self.annotations
+        ]
+        self._scale_ann_orig = None
+
     def _on_press(self, event) -> None:
         if self.closed or self.state == STATE_LONG:
             return
@@ -788,20 +808,8 @@ class CaptureOverlay:
                 if self._sel_ann is not None:
                     self._sel_ann = None
                     self._refresh()
-                self._drag_mode = "move"
-                self._drag_start = (x, y)
-                self._drag_origin = self.selection
-                if self._edit_base is not None:
-                    self._move_ann_orig = [
-                        (
-                            ann,
-                            [(float(px), float(py)) for px, py in ann.points],
-                        )
-                        for ann in self.annotations
-                    ]
-                else:
-                    self._move_ann_orig = None
-                self._scale_ann_orig = None
+                # Moving the image is bound to right-button drag now; a blank
+                # left-button drag no longer starts moving.
                 return
             if self.tool is None and self._edit_base is None:
                 self._begin_new_selection(x, y)
@@ -897,7 +905,7 @@ class CaptureOverlay:
             dx = x - self._drag_start[0]
             dy = y - self._drag_start[1]
             self.selection = self._drag_origin.moved(dx, dy, self.vw, self.vh)
-            if self._edit_base is not None and self._move_ann_orig is not None:
+            if self._move_ann_orig is not None:
                 adx = self.selection.x0 - self._drag_origin.x0
                 ady = self.selection.y0 - self._drag_origin.y0
                 for ann, orig_points in self._move_ann_orig:
@@ -974,11 +982,7 @@ class CaptureOverlay:
                 if self.state == STATE_EDIT:
                     self._show_toolbar()
         elif self._drag_mode in ("move", "resize"):
-            if (
-                self._edit_base is not None
-                and self._drag_origin is not None
-                and self.selection is not None
-            ):
+            if self._drag_origin is not None and self.selection is not None:
                 origin = self._drag_origin
                 sel = self.selection
                 if self._drag_mode == "move":
@@ -991,7 +995,7 @@ class CaptureOverlay:
                                     (px + tdx, py + tdy)
                                     for px, py in item.points
                                 ]
-                elif self._drag_mode == "resize":
+                elif self._edit_base is not None and self._drag_mode == "resize":
                     if (
                         (sel.width, sel.height)
                         != (origin.width, origin.height)
@@ -1018,7 +1022,7 @@ class CaptureOverlay:
                             (max(1, sel.width), max(1, sel.height)),
                             Image.Resampling.LANCZOS,
                         )
-                    self._edit_preview_base = None
+                        self._edit_preview_base = None
             self._move_ann_orig = None
             self._scale_ann_orig = None
             self.state = STATE_EDIT
@@ -1283,6 +1287,61 @@ class CaptureOverlay:
         except tk.TclError:
             pass
 
+    def _on_right_press(self, event):
+        if self.closed:
+            return "break"
+        if self._text_entry is not None or self._drawing or self._long_active:
+            self._on_right_click(event)
+            return "break"
+        if (
+            self.selection is not None
+            and self.state in (STATE_EDIT, STATE_DRAWING)
+        ):
+            x, y = self._point(event)
+            if self.selection.contains(x, y):
+                self._begin_move_drag(x, y)
+                self._right_moving = True
+                self._right_moved = False
+                self.state = STATE_EDIT
+                return "break"
+        return None
+
+    def _on_right_drag(self, event):
+        if self.closed or not self._right_moving:
+            return "break"
+        x, y = self._point(event)
+        if (
+            abs(x - self._drag_start[0]) > 2
+            or abs(y - self._drag_start[1]) > 2
+        ):
+            self._right_moved = True
+        if self._right_moved:
+            self._on_drag(event)
+        return "break"
+
+    def _on_right_release(self, event):
+        if self.closed or not self._right_moving:
+            return "break"
+        self._right_moving = False
+        x, y = self._point(event)
+        moved = (
+            self._right_moved
+            or abs(x - self._drag_start[0]) > 2
+            or abs(y - self._drag_start[1]) > 2
+        )
+        self._right_moved = False
+        if moved:
+            self._on_drag(event)
+            self._on_release(event)
+        else:
+            self._drag_mode = None
+            self._drag_handle = None
+            self._drag_origin = None
+            self._move_ann_orig = None
+            self._scale_ann_orig = None
+            self._on_right_click(event)
+        return "break"
+
     def _on_right_click(self, _event=None) -> None:
         if self.closed:
             return
@@ -1346,6 +1405,19 @@ class CaptureOverlay:
         self.color = color
         self.toolbar.set_color(color)
         self.focus_canvas()
+
+    def set_mosaic_style(self, style: str) -> None:
+        if style not in ("blur", "pixel", "solid"):
+            return
+        self.mosaic_style = style
+        if style == "solid" and self.color == PALETTE[0]:
+            # Solid redaction blocks should default to black, not the red
+            # annotation color; an explicitly chosen color is kept.
+            self.color = "#000000"
+            self.toolbar.set_color("#000000")
+        self.toolbar.set_mosaic_style(style)
+        self.focus_canvas()
+        log.info("mosaic style=%s", style)
 
     def set_width(self, width: int) -> None:
         self.line_width = width
@@ -1414,7 +1486,11 @@ class CaptureOverlay:
             if len(pts) >= 4:
                 self.canvas.create_line(
                     *pts,
-                    fill="#7c828c",
+                    fill=(
+                        self.color
+                        if self.mosaic_style == "solid"
+                        else "#7c828c"
+                    ),
                     width=self._brush_width(),
                     capstyle="round",
                     smooth=True,
@@ -1433,6 +1509,29 @@ class CaptureOverlay:
                     width=width,
                     tags="preview",
                 )
+            elif self.tool == "mosaic_rect":
+                if self.mosaic_style == "solid":
+                    self.canvas.create_rectangle(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        fill=self.color,
+                        outline="",
+                        tags="preview",
+                    )
+                else:
+                    self.canvas.create_rectangle(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        fill="#7c828c",
+                        stipple="gray25",
+                        outline="#7c828c",
+                        width=1,
+                        tags="preview",
+                    )
             elif self.tool == "line":
                 self.canvas.create_line(
                     x0,
@@ -1486,6 +1585,17 @@ class CaptureOverlay:
                     list(self._points),
                     self.color,
                     self._brush_width(),
+                    style=self.mosaic_style,
+                )
+        elif self.tool == "mosaic_rect":
+            x0, y0 = self._start
+            if abs(cx - x0) >= 3 and abs(cy - y0) >= 3:
+                ann = Annotation(
+                    "mosaic",
+                    [self._start, (cx, cy)],
+                    self.color,
+                    self.line_width,
+                    style=self.mosaic_style,
                 )
         elif self.tool == "line":
             x0, y0 = self._start
@@ -1890,6 +2000,7 @@ class CaptureOverlay:
                     item.width,
                     item.text,
                     item.font_size,
+                    item.style,
                 )
                 for item in self.annotations
             ]
@@ -1921,6 +2032,7 @@ class CaptureOverlay:
                 item.width,
                 item.text,
                 item.font_size,
+                item.style,
             )
             for item in self.history[self.history_index]
         ]
@@ -1944,6 +2056,7 @@ class CaptureOverlay:
                 item.width,
                 item.text,
                 item.font_size,
+                item.style,
             )
             for item in self.history[self.history_index]
         ]
@@ -2877,6 +2990,7 @@ class CaptureOverlay:
             max(1, int(round(ann.width / scale))),
             ann.text,
             max(8, int(round(ann.font_size / scale))),
+            ann.style,
         )
 
     def _refresh_long(self) -> None:
@@ -3129,6 +3243,7 @@ class CaptureOverlay:
                                 ],
                                 self.color,
                                 self.line_width,
+                                style=self.mosaic_style,
                             )
                         )
                     self._snapshot()

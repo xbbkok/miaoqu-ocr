@@ -90,6 +90,8 @@ class PinWindow:
         self._render_fast = False
         self._drag = None
         self._resize = None
+        self._right_drag = None
+        self._right_moved = False
         self._menu = None
         self._controls_visible = False
 
@@ -118,9 +120,13 @@ class PinWindow:
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
-        self.canvas.bind("<Button-3>", self._show_menu)
+        self.canvas.bind("<ButtonPress-3>", self._on_right_press)
+        self.canvas.bind("<B3-Motion>", self._on_right_drag)
+        self.canvas.bind("<ButtonRelease-3>", self._on_right_release)
         self.canvas.bind("<Escape>", lambda _e: self.close())
-        self.win.bind("<Button-3>", self._show_menu)
+        self.win.bind("<ButtonPress-3>", self._on_right_press)
+        self.win.bind("<B3-Motion>", self._on_right_drag)
+        self.win.bind("<ButtonRelease-3>", self._on_right_release)
         self.win.bind("<Escape>", lambda _e: self.close())
 
         self._apply_geometry(
@@ -335,12 +341,9 @@ class PinWindow:
             }
             self._drag = None
         else:
-            self._drag = {
-                "px": event.x_root,
-                "py": event.y_root,
-                "x": self._x,
-                "y": self._y,
-            }
+            # Interior left-drag no longer moves the pin; right-button drag
+            # is the move gesture now (same as the screenshot editor).
+            self._drag = None
             self._resize = None
 
     def _on_drag(self, event) -> None:
@@ -430,6 +433,45 @@ class PinWindow:
                 self.canvas.configure(cursor="fleur")
             except tk.TclError:
                 pass
+
+    def _on_right_press(self, event):
+        if self.closed:
+            return "break"
+        self.win.lift()
+        self._right_drag = {
+            "px": event.x_root,
+            "py": event.y_root,
+            "x": self._x,
+            "y": self._y,
+        }
+        self._right_moved = False
+        return "break"
+
+    def _on_right_drag(self, event):
+        if self.closed or self._right_drag is None:
+            return "break"
+        drag = self._right_drag
+        dx = event.x_root - drag["px"]
+        dy = event.y_root - drag["py"]
+        if abs(dx) > 2 or abs(dy) > 2:
+            self._right_moved = True
+        self._x = drag["x"] + dx
+        self._y = drag["y"] + dy
+        try:
+            self.win.geometry(f"+{self._x}+{self._y}")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_right_release(self, event):
+        if self.closed or self._right_drag is None:
+            return "break"
+        moved = self._right_moved
+        self._right_drag = None
+        self._right_moved = False
+        if not moved:
+            self._show_menu(event)
+        return "break"
 
     def _on_double_click(self, event):
         if self.closed:

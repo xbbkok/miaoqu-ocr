@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 APP_NAME = "秒取 OCR"
-VERSION = "1.2.9"
+VERSION = "1.2.10"
 
 ACCENT = "#2563eb"
 ACCENT_HOVER = "#1d4ed8"
